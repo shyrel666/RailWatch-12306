@@ -172,7 +172,7 @@ describe("build-runtime environment", () => {
 type Step = { name?: string; run?: string; uses?: string; if?: string; with?: Record<string, unknown> };
 type Workflow = { jobs: Record<string, { "runs-on": string; "timeout-minutes"?: number; strategy?: { matrix: Record<string, unknown> }; steps: Step[] }> };
 const workflowSteps = (file: string) =>
-  Object.values((yaml.load(read(`.github/workflows/${file}`)) as Workflow).jobs).flatMap((job) => job.steps);
+  Object.values((yaml.load(read(`.github/workflows/${file}`)) as Workflow).jobs).flatMap((job) => job.steps ?? []);
 
 describe("toolchain versions have one source", () => {
   test.each(["ci.yml", "package-release.yml"])("%s takes Python and Node from .python-version and .nvmrc", (file) => {
@@ -220,7 +220,7 @@ describe("toolchain versions have one source", () => {
     for (const step of steps) expect(step.if).toBe("${{ runner.os == 'Windows' }}");
     const scripts = (JSON.parse(read("package.json")) as { scripts: Record<string, string> }).scripts;
     expect(scripts["package:unpacked"]).toBe("electron-builder --dir --publish never");
-    const evidence = job.steps.find((step) => step.with?.name === "qa-windows-smoke");
+    const evidence = job.steps.find((step) => step.with?.name === "qa-ci-windows-smoke");
     expect(evidence?.if).toBe("${{ always() && runner.os == 'Windows' }}");
   });
 

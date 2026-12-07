@@ -8,10 +8,14 @@ type Workflow = {
   on: { push: { tags: string[] }; workflow_dispatch: { inputs: { platforms: { options: string[]; default: string } } } };
   permissions: Record<string, string>;
   concurrency: { group: string; "cancel-in-progress": boolean };
-  jobs: Record<"windows" | "macos" | "publish", Job>;
+  jobs: Record<"windows" | "macos" | "publish", Job> & { ci: { uses: string } };
 };
 
 const workflow = yaml.load(readFileSync(new URL("../../.github/workflows/package-release.yml", import.meta.url), "utf8")) as Workflow;
+const ci = yaml.load(readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8")) as {
+  on: { push: { branches: string[]; "tags-ignore": string[] } };
+  jobs: { test: Job };
+};
 const { windows, macos, publish } = workflow.jobs;
 const runs = (job: Job) => job.steps.map((step) => step.run ?? "").join("\n");
 const stepIndex = (job: Job, name: string) => job.steps.findIndex((step) => step.name === name);
@@ -45,14 +49,31 @@ describe("package-release workflow", () => {
     expect(runs(macos)).toContain("-c.extraMetadata.railwatchMacUpdateMode=manual");
   });
 
-  test("only the publish job touches the GitHub Release", () => {
+  test("release tags run the same commit's CI inside the release workflow, including manual releases", () => {
+    expect(ci.on).toHaveProperty("workflow_call");
+    expect(ci.on).toHaveProperty("pull_request");
+    expect(ci.on.push.branches).toEqual(["**"]);
+    expect(ci.on.push["tags-ignore"]).toEqual(workflow.on.push.tags);
+    expect(workflow.jobs.ci).toEqual({ uses: "./.github/workflows/ci.yml" });
+    for (const job of [ci.jobs.test, windows, macos, publish]) {
+      const checkout = job.steps.find(step => step.uses?.startsWith("actions/checkout@"));
+      expect(checkout?.with?.ref).toBe("${{ github.sha }}");
+    }
+    const uploads = (job: Job) => job.steps.filter(step => step.uses?.startsWith("actions/upload-artifact@"))
+      .map(step => step.with?.name);
+    const packageArtifacts = [...uploads(windows), ...uploads(macos)];
+    for (const name of uploads(ci.jobs.test)) expect(packageArtifacts).not.toContain(name);
+  });
+
+  test("publishing requires successful CI even when a manual run skips a platform", () => {
     expect(runs(windows)).not.toContain("gh release");
     expect(runs(macos)).not.toContain("gh release");
     expect(runs(publish)).toContain("gh release create");
     expect(runs(publish)).toContain("gh release upload");
-    expect(publish.needs).toEqual(["windows", "macos"]);
+    expect(publish.needs).toEqual(["ci", "windows", "macos"]);
     expect(normalize(publish.if)).toBe(normalize(`\${{
       !cancelled() &&
+      needs.ci.result == 'success' &&
       (needs.windows.result == 'success' ||
         (github.event_name == 'workflow_dispatch' && inputs.platforms == 'macos' && needs.windows.result == 'skipped')) &&
       (needs.macos.result == 'success' ||
@@ -116,6 +137,9 @@ describe("package-release workflow", () => {
 
   test("an existing release keeps its latest marker and new releases compare versions", () => {
     const script = runs(publish);
+    expect(script).toContain('git fetch --no-tags --depth=1 origin "refs/tags/$tag"');
+    expect(script).toContain('test "$(git rev-parse \'FETCH_HEAD^{commit}\')" = "$GITHUB_SHA"');
+    expect(script).toContain("--verify-tag");
     expect(script).toContain("--clobber");
     expect(script).toContain("releases/latest");
     expect(script).toContain("--prerelease --latest=false");

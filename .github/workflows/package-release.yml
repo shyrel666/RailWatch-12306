@@ -25,6 +25,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # A local reusable workflow runs at the caller's commit, including manual runs.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   windows:
     name: Build Windows installer
     if: ${{ github.event_name == 'push' || inputs.platforms != 'macos' }}
@@ -33,6 +37,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -126,6 +132,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -260,12 +268,13 @@ jobs:
     permissions:
       contents: write
     name: Publish GitHub Release
-    needs: [windows, macos]
+    needs: [ci, windows, macos]
     # Skipped jobs must be handled explicitly: a selected platform has to succeed,
     # and only the platform left out of a manual run may be skipped.
     if: >-
       ${{
         !cancelled() &&
+        needs.ci.result == 'success' &&
         (needs.windows.result == 'success' ||
           (github.event_name == 'workflow_dispatch' && inputs.platforms == 'macos' && needs.windows.result == 'skipped')) &&
         (needs.macos.result == 'success' ||
@@ -280,6 +289,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -337,6 +348,9 @@ jobs:
           set -euo pipefail
           mapfile -t assets < upload-list.txt
           tag="$RELEASE_TAG"
+          # A moved or deleted tag must not receive assets from a previous run.
+          git fetch --no-tags --depth=1 origin "refs/tags/$tag"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             # Keep the other platform's assets and the existing "latest" marker.
             gh release upload "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
@@ -369,7 +383,7 @@ jobs:
           else
             notes=(--notes "$title")
           fi
-          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --title "$title" "${notes[@]}" "${latest[@]}"
+          gh release create "$tag" "${assets[@]}" --verify-tag --repo "$GITHUB_REPOSITORY" --title "$title" "${notes[@]}" "${latest[@]}"
           if [ "${latest[0]}" = --latest ] && { [ "$WINDOWS_RESULT" != success ] || [ "$MACOS_RESULT" != success ]; }; then
             {
               echo "### Single-platform release"

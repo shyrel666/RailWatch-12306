@@ -70,6 +70,12 @@ python -X utf8 tests/runtime_order_smoke.py --non-ascii-profile
 python -X utf8 tests/packaged_smoke.py --non-ascii-profile
 ```
 
+## Release Checks
+
+Pushing a version tag runs the Windows and macOS CI jobs inside **Package Release** alongside the installer builds. Check that workflow for the tag's test results. A manual single-platform release also runs both CI jobs.
+
+GitHub Release publication requires successful CI and all selected builds for the same commit. Immediately before creating a release or uploading assets, the workflow checks that the remote tag still points to that commit.
+
 ## Pull Request Checklist
 
 - Tests and build commands pass locally.

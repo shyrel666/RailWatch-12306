@@ -81,6 +81,7 @@ async function advance(milliseconds: number) {
   await act(async () => { await vi.advanceTimersByTimeAsync(milliseconds); });
 }
 
+// Allow for rendering the full app on slower Windows runners. The 1499/1500 ms checks use fake time.
 test("dashboard navigates first, prepares for 1.5 seconds, then checks once and applies the result", async () => {
   let finish!: (status: RailWatchStatus) => void;
   checkEnvironment.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
@@ -119,7 +120,7 @@ test("dashboard navigates first, prepares for 1.5 seconds, then checks once and 
   expect(button.hasAttribute("disabled")).toBe(false);
   expect(screen.getByText("环境检查完成，运行环境已就绪。").closest(".ant-message-notice")?.classList
     .contains("railwatch-environment-success")).toBe(true);
-});
+}, 15_000);
 
 test("leaving during preparation cancels it, and reopening settings keeps the manual check immediate", async () => {
   await openApp();
