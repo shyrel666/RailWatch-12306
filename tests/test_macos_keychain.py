@@ -1,9 +1,11 @@
-"""macOS notification secrets: one keychain item, read only off the startup path."""
+"""macOS notification secrets: one keychain read per version, off the startup path."""
 import json
 import os
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from railwatch_bridge import RailWatchBridge
@@ -57,30 +59,32 @@ class FakeBackend:
         del self.items[(service, account)]
 
 
-class FakeStore:
-    """MacSecretStore stand-in whose reads can be held to imitate an open prompt."""
+class FakeStore(MacSecretStore):
+    """Use the real version selection with an in-memory backend and a controllable prompt."""
 
     def __init__(self, values=None, read_error=None):
-        self.values = values
+        super().__init__(backend=FakeBackend())
+        if values:
+            super().write_all(values)
         self.read_error = read_error
         self.release = threading.Event()
         self.release.set()
         self.calls = []
 
-    def read_all(self):
+    def read_all(self, version=""):
         self.calls.append("read_all")
         self.release.wait(5)
         if self.read_error:
             raise self.read_error
-        return None if self.values is None else dict(self.values)
+        return super().read_all(version)
 
-    def write_all(self, secrets):
+    def write_all(self, secrets, version=""):
         self.calls.append("write_all")
-        self.values = {key: value for key, value in secrets.items() if value} or None
+        super().write_all(secrets, version)
 
-    def delete(self):
+    def delete(self, version=None):
         self.calls.append("delete")
-        self.values = None
+        super().delete(version)
 
 
 class MacSecretStoreTests(unittest.TestCase):
@@ -184,7 +188,8 @@ class KeychainBridgeTests(unittest.TestCase):
         self.assertEqual(persisted["server_chan_key"], "keychain:server_chan_key")
         self.assertEqual(persisted["wecom_webhook_url"], "")
         self.assertNotIn("mail-secret", json.dumps(persisted))
-        self.assertEqual(store.values, {"email_password": "mail-secret", "server_chan_key": "send"})
+        self.assertEqual(store.read_all(persisted["keychain_version"]),
+                         {"email_password": "mail-secret", "server_chan_key": "send"})
 
         secrets = every_secret()
         self.assertLessEqual({"bark_key", "ntfy_topic_url", "ntfy_token"}, set(secrets))
@@ -196,7 +201,7 @@ class KeychainBridgeTests(unittest.TestCase):
                 self.assertNotIn(value, json.dumps(persisted))
                 self.assertEqual(result["notification_settings"][field], "")
                 self.assertTrue(result["notification_settings"][f"{field}_configured"])
-        self.assertEqual(store.values, secrets)
+        self.assertEqual(store.read_all(persisted["keychain_version"]), secrets)
         writes = store.calls.count("write_all")
         bridge.save_preferences(notification_settings={"sound_loop": False})
         self.assertEqual(store.calls.count("write_all"), writes)  # Unchanged secrets skip the keychain.
@@ -286,7 +291,8 @@ class KeychainBridgeTests(unittest.TestCase):
             bridge.save_preferences(notification_settings={"server_chan_key": "new"})
         self.assertTrue(finished.wait(5))
         bridge.save_preferences(notification_settings={"server_chan_key": "new"})
-        self.assertEqual(store.values, {"email_password": "original", "server_chan_key": "new"})
+        self.assertEqual(store.read_all(self.read_settings()["keychain_version"]),
+                         {"email_password": "original", "server_chan_key": "new"})
 
     def test_denied_read_handles_corrupt_or_markerless_settings_file(self, _):
         self.write_settings({"email_password": "keychain:email_password", "email_enabled": True})
@@ -300,7 +306,8 @@ class KeychainBridgeTests(unittest.TestCase):
         self.assertEqual(store.calls, ["read_all"])
         self.write_settings({"sound_loop": True})
         bridge.save_preferences(notification_settings={"server_chan_key": "new"})
-        self.assertEqual(store.values, {"server_chan_key": "new"})
+        store.read_error = None
+        self.assertEqual(store.read_all(self.read_settings()["keychain_version"]), {"server_chan_key": "new"})
         self.assertEqual(self.read_settings()["server_chan_key"], "keychain:server_chan_key")
 
     def test_legacy_plaintext_is_migrated_in_the_background(self, _):
@@ -310,7 +317,7 @@ class KeychainBridgeTests(unittest.TestCase):
         self.assertEqual(bridge.notification_service.settings["server_chan_key"], "plain-key")
         self.assertTrue(finished.wait(5))
         self.assertNotIn("read_all", store.calls)  # Nothing stored yet, so no read prompt.
-        self.assertEqual(store.values, {"server_chan_key": "plain-key"})
+        self.assertEqual(store.read_all(self.read_settings()["keychain_version"]), {"server_chan_key": "plain-key"})
         self.assertEqual(self.read_settings()["server_chan_key"], "keychain:server_chan_key")
         self.assertTrue(bridge.notification_service.settings["server_chan_enabled"])
 
@@ -344,12 +351,175 @@ class KeychainBridgeTests(unittest.TestCase):
         self.assertIn("delete", store.calls)
         self.assertEqual(result["warning"], "")
 
+    def test_clear_invalidates_preload_before_releasing_the_settings_lock(self, _):
+        self.write_settings({"email_password": "keychain:email_password", "server_chan_key": "legacy"})
+        store = FakeStore({"email_password": "old"})
+        with patch.object(RailWatchBridge, "_start_keychain_preload"):
+            bridge, finished, _ = self.bridge(store)
+        generation = bridge._keychain_generation
+        lock = bridge._settings_lock
+
+        @contextmanager
+        def finish_on_unlock():
+            with lock:
+                yield
+            # Reproduce the exact window between resetting the service and deleting the item.
+            bridge._settings_lock = lock
+            bridge._finish_keychain_preload(generation, {"email_password": "old"}, "ready", "")
+
+        bridge._settings_lock = finish_on_unlock()
+        with patch("railwatch_bridge.release_orphan_browsers"):
+            bridge.clear_local_data(confirmed=True)
+        self.assertFalse(finished.is_set())
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(bridge.notification_service.settings["email_password"], "")
+        self.assertIsNone(bridge._keychain_written)
+
+    def test_clear_during_migration_discards_the_uncommitted_write(self, _):
+        self.write_settings({"email_password": "legacy"})
+        store = FakeStore()
+        with patch.object(RailWatchBridge, "_start_keychain_preload"):
+            bridge, finished, _ = self.bridge(store)
+        entered, release = threading.Event(), threading.Event()
+        write = store.write_all
+
+        def delayed_write(*args):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            write(*args)
+
+        with patch.object(store, "write_all", side_effect=delayed_write), ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(bridge._preload_keychain_secrets, bridge._keychain_generation)
+            try:
+                self.assertTrue(entered.wait(5))
+                with patch("railwatch_bridge.release_orphan_browsers"):
+                    bridge.clear_local_data(confirmed=True)
+            finally:
+                release.set()
+            worker.result(timeout=5)
+        self.assertFalse(finished.is_set())
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(store._backend.items, {})
+
+    def test_clear_deletes_outside_settings_lock_without_erasing_a_concurrent_save(self, _):
+        store = FakeStore()
+        bridge, _, _ = self.bridge(store)
+        bridge.save_preferences(notification_settings={"email_password": "old"})
+        entered, release = threading.Event(), threading.Event()
+        delete = store.delete
+
+        def delayed_delete():
+            entered.set()
+            self.assertTrue(release.wait(5))
+            delete()
+
+        with patch("railwatch_bridge.release_orphan_browsers"), patch.object(store, "delete", delayed_delete), \
+                ThreadPoolExecutor(1) as pool:
+            clearing = pool.submit(bridge.clear_local_data, confirmed=True)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertFalse(bridge.load_preferences()["notification_settings"]["email_password_configured"])
+                with self.assertRaisesRegex(RuntimeError, "稍后重试"):
+                    bridge.save_preferences(notification_settings={"email_password": "new"})
+            finally:
+                release.set()
+            self.assertEqual(clearing.result(timeout=5)["warning"], "")
+        bridge.save_preferences(notification_settings={"email_password": "new"})
+        self.assertEqual(store.read_all(self.read_settings()["keychain_version"]), {"email_password": "new"})
+
+    def test_smtp_rotation_selects_the_matching_password_across_failed_and_successful_commits(self, _):
+        store = FakeStore()
+        bridge, _, _ = self.bridge(store)
+        bridge.save_preferences(notification_settings={
+            "email_enabled": True, "email_user": "me@example.org", "email_to": "to@example.org",
+            "email_smtp_host": "old.example.org", "email_password": "old-password",
+        })
+        before = self.read_settings()
+        old = before["keychain_version"]
+        change = {"email_smtp_host": "new.example.org", "email_password": "new-password"}
+
+        def fail_replace(temporary, _destination):
+            with open(temporary, encoding="utf-8") as handle:
+                staged = json.load(handle)["keychain_version"]
+            self.assertNotEqual(staged, old)
+            self.assertEqual(self.read_settings(), before)
+            self.assertEqual(store.read_all(old)["email_password"], "old-password")
+            self.assertEqual(store.read_all(staged)["email_password"], "new-password")
+            raise PermissionError("replace failed")
+
+        def check_restart(host, password):
+            restored, finished, _ = self.bridge(store)
+            self.addCleanup(restored.notification_service.close)
+            self.assertTrue(finished.wait(5))
+            with patch("railwatch_notify.smtplib.SMTP_SSL") as smtp:
+                self.assertEqual(restored.test_notification()["email"]["status"], "success")
+                self.assertEqual(smtp.call_args.args[0], host)
+                smtp.return_value.__enter__.return_value.login.assert_called_once_with("me@example.org", password)
+
+        with patch("railwatch_preferences.os.replace", side_effect=fail_replace):
+            with self.assertRaisesRegex(PermissionError, "replace failed"):
+                bridge.save_preferences(notification_settings=change)
+        self.assertEqual(self.read_settings(), before)
+        self.assertEqual(len(store._backend.items), 1)
+        self.assertEqual(bridge.notification_service.settings["email_password"], "old-password")
+        check_restart("old.example.org", "old-password")
+
+        bridge.save_preferences(notification_settings=change)
+        self.assertNotEqual(self.read_settings()["keychain_version"], old)
+        self.assertIsNone(store.read_all(old))
+        check_restart("new.example.org", "new-password")
+
+    def test_failed_cleanup_keeps_committed_version_and_clear_removes_both_items(self, _):
+        self.write_settings({"email_password": "keychain:email_password"})
+        store = FakeStore({"email_password": "legacy"})
+        bridge, finished, _ = self.bridge(store)
+        self.assertTrue(finished.wait(5))
+        with patch.object(store, "delete", side_effect=KeyringLocked("denied")):
+            bridge.save_preferences(notification_settings={"email_password": "new"})
+        self.assertEqual(bridge.notification_service.settings["email_password"], "new")
+        self.assertTrue(any("未能清理" in entry["message"] for entry in bridge.log_entries))
+        self.assertEqual(len(store._backend.items), 2)
+        restored, finished, _ = self.bridge(store)
+        self.assertTrue(finished.wait(5))
+        self.assertEqual(restored.notification_service.settings["email_password"], "new")
+        with patch("railwatch_bridge.release_orphan_browsers"):
+            restored.clear_local_data(confirmed=True)
+        self.assertEqual(store._backend.items, {})
+
+    def test_stale_config_cannot_read_a_newer_password_after_account_reuse(self, _):
+        store = FakeStore()
+        bridge, _, _ = self.bridge(store)
+        bridge.save_preferences(notification_settings={"email_enabled": True, "email_password": "first"})
+        stale = self.read_settings()
+        bridge.save_preferences(notification_settings={"email_password": "second"})
+        bridge.save_preferences(notification_settings={"email_password": "third"})
+        self.write_settings(stale)
+        restored, finished, events = self.bridge(store)
+        self.assertTrue(finished.wait(5))
+        self.assertEqual(events[-1]["payload"]["status"], "missing")
+        self.assertFalse(restored.notification_service.settings["email_enabled"])
+        self.assertEqual(restored.notification_service.settings["email_password"], "")
+
+    def test_removing_last_secret_waits_for_the_file_commit(self, _):
+        store = FakeStore()
+        bridge, _, _ = self.bridge(store)
+        bridge.save_preferences(notification_settings={"email_password": "old"})
+        before = self.read_settings()
+        with patch("railwatch_preferences.os.replace", side_effect=PermissionError("busy")):
+            with self.assertRaises(PermissionError):
+                bridge.save_preferences(notification_settings={"email_password": None})
+        self.assertEqual(self.read_settings(), before)
+        self.assertEqual(store.read_all(before["keychain_version"]), {"email_password": "old"})
+        bridge.save_preferences(notification_settings={"email_password": None})
+        self.assertNotIn("keychain_version", self.read_settings())
+        self.assertEqual(store._backend.items, {})
+
     def test_keychain_write_failure_keeps_the_previous_file_and_service(self, _):
         store = FakeStore()
         bridge, _, _ = self.bridge(store)
         bridge.save_preferences(notification_settings={"email_password": "old"})
         before = self.read_settings()
-        store.write_all = lambda _secrets: (_ for _ in ()).throw(KeyringLocked("denied"))
+        store.write_all = lambda *_: (_ for _ in ()).throw(KeyringLocked("denied"))
         with self.assertRaisesRegex(RuntimeError, "钥匙串写入失败"):
             bridge.save_preferences(notification_settings={"email_password": "new"})
         self.assertEqual(self.read_settings(), before)
@@ -386,9 +556,11 @@ class SystemKeychainIsolationTests(unittest.TestCase):
         with in_memory_keychain() as keyring:
             bridge = RailWatchBridge(data_dir=self.data_dir)
             bridge.save_preferences(notification_settings={"email_password": "mail"})
-            self.assertEqual(json.loads(keyring.items[(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)]), {"email_password": "mail"})
             with open(self.path, encoding="utf-8") as handle:
-                self.assertEqual(json.load(handle)["email_password"], "keychain:email_password")
+                saved = json.load(handle)
+            self.assertEqual(saved["email_password"], "keychain:email_password")
+            self.assertEqual(json.loads(keyring.items[(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)]),
+                             {"email_password": "mail", "keychain_version": saved["keychain_version"]})
             bridge.save_preferences(notification_settings={"email_password": None})
             self.assertEqual(keyring.items, {})
 

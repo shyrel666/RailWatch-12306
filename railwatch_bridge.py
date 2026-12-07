@@ -55,6 +55,7 @@ from railwatch_preferences import (
     keychain_marker,
     load_ui_preferences,
     load_trip_draft,
+    next_keychain_version,
     protect_local_secret,
     save_ui_preferences,
     save_trip_draft,
@@ -372,13 +373,15 @@ class RailWatchBridge:
         self.log_entries: List[Dict[str, str]] = []
         self._log_lock = threading.RLock()
         self._settings_lock = PREFERENCES_LOCK
-        # macOS keeps notification secrets in one keychain item. Reading it may
+        # macOS groups notification secrets by version. Reading them may
         # wait for the user's authorization, so it never runs during startup.
         self._secret_store = secret_store if secret_store is not None else (
             MacSecretStore() if uses_system_keychain() else None)
         self._keychain_pending: frozenset = frozenset()
         self._keychain_migration: Dict[str, str] = {}
         self._keychain_written: Optional[Dict[str, str]] = None
+        self._keychain_version: Optional[str] = None  # "" identifies the original unversioned item.
+        self._keychain_write_lock = threading.Lock()
         self._keychain_generation = 0
         self._keychain_read_failed = False
         self._notification_read_failed = False
@@ -2076,7 +2079,18 @@ class RailWatchBridge:
             self.notification_service = NotificationService(log_callback=self.log)
             self._notification_read_failed = False
             self.config_manager = ConfigManager(self.data_dir) if CORE_AVAILABLE and ConfigManager else None
-        keychain_warning = self._clear_keychain_secrets()
+            # Invalidate outstanding reads before a worker can see the fresh service.
+            busy = bool(self._keychain_pending or self._keychain_migration)
+            self._keychain_generation += 1
+            self._keychain_pending = frozenset()
+            self._keychain_migration = {}
+            self._keychain_read_failed = False
+            self._keychain_written = None
+            self._keychain_version = None
+            # Reserve both accounts before unlocking so deletion cannot race a new save.
+            delete_keychain = (self._secret_store is not None and not busy
+                               and self._keychain_write_lock.acquire(blocking=False))
+        keychain_warning = self._clear_keychain_secrets(delete_keychain)
         self._task = None
         self._last_rehearsal_at = float("-inf")
         self._param_filler = None
@@ -2295,21 +2309,59 @@ class RailWatchBridge:
             self.log(f"通知设置无法读取，已禁用外部通知通道: {exc}", "WARN")
             return merge_notification_settings()
 
-    def _save_notification_settings(self, settings: dict) -> None:
-        secrets = {field: str(settings.get(field) or "") for field in NOTIFICATION_SECRET_FIELDS}
-        with self._settings_lock:
-            # Commit the keychain first so a refused write leaves the file untouched.
-            if self._secret_store is not None and any(
-                    value != (self.notification_service.settings.get(field) or "") for field, value in secrets.items()):
-                self._write_keychain_secrets(secrets)
-            self._persist_notification_file(settings)
-
-    def _persist_notification_file(self, settings: dict) -> None:
+    def _save_notification_settings(self, settings: dict, *, generation: Optional[int] = None) -> None:
+        path = self._notification_settings_path()
         persisted = merge_notification_settings(settings)
+        if self._secret_store is None:
+            for field in NOTIFICATION_SECRET_FIELDS:
+                persisted[field] = protect_local_secret(persisted.get(field, ""), field)
+            with self._settings_lock:
+                atomic_write_json(path, persisted)
+            return
+
+        secrets = {field: str(persisted[field]) for field in NOTIFICATION_SECRET_FIELDS if persisted.get(field)}
         for field in NOTIFICATION_SECRET_FIELDS:
-            persisted[field] = protect_local_secret(persisted.get(field, ""), field)
+            persisted[field] = keychain_marker(field) if field in secrets else ""
         with self._settings_lock:
-            atomic_write_json(self._notification_settings_path(), persisted)
+            if generation is not None and generation != self._keychain_generation:
+                return
+            previous = self._keychain_version
+            version = previous if secrets else None
+            if secrets and secrets != self._keychain_written:
+                version = next_keychain_version(previous)
+            if version:
+                persisted["keychain_version"] = version
+            if version == previous:
+                atomic_write_json(path, persisted)
+                return
+            if not self._keychain_write_lock.acquire(blocking=False):
+                raise RuntimeError("系统钥匙串正在更新，请稍后重试。")
+
+        # A background migration can wait for authorization without holding the
+        # settings lock. Only the atomic file replacement selects the new version.
+        discard = None
+        try:
+            if version:
+                try:
+                    self._secret_store.write_all(secrets, version)
+                except Exception as exc:
+                    raise RuntimeError(f"macOS 钥匙串写入失败，通知凭据未保存：{exc}") from exc
+                discard = version
+            with self._settings_lock:
+                if generation is not None and generation != self._keychain_generation:
+                    return
+                atomic_write_json(path, persisted)
+                self._keychain_version = version
+                self._keychain_written = secrets
+                discard = previous
+        finally:
+            try:
+                if discard is not None:
+                    self._secret_store.delete(discard)
+            except Exception:
+                self.log("未能清理未使用的钥匙串通知凭据，可通过清除本地数据重试。", "WARN")
+            finally:
+                self._keychain_write_lock.release()
 
     @property
     def notification_credentials_pending(self) -> bool:
@@ -2317,6 +2369,9 @@ class RailWatchBridge:
 
     def _load_keychain_backed_settings(self, payload: dict) -> dict:
         """Read non-secret settings only; keychain secrets load in the background."""
+        version = payload.pop("keychain_version", "")
+        if version != "" and (not isinstance(version, str) or not re.fullmatch(r"[ab]-[0-9a-f]{32}", version)):
+            raise ValueError("通知凭据的钥匙串版本无效。")
         pending, legacy = set(), {}
         for field in NOTIFICATION_SECRET_FIELDS:
             value = str(payload.get(field) or "")
@@ -2329,6 +2384,7 @@ class RailWatchBridge:
                 unprotect_local_secret(value, field)  # Raises: a Windows blob cannot be read here.
             elif value:
                 legacy[field] = value  # Plaintext from an older build: usable now, migrated later.
+        self._keychain_version = version if pending else None
         self._keychain_pending = frozenset(pending)
         self._keychain_migration = legacy
         return merge_notification_settings(payload)
@@ -2346,13 +2402,17 @@ class RailWatchBridge:
         An authorization prompt may block here indefinitely; there is no
         deadline, so a slow answer is never mistaken for a refusal.
         """
-        pending, legacy = self._keychain_pending, dict(self._keychain_migration)
+        with self._settings_lock:
+            if generation != self._keychain_generation:
+                return
+            pending, version = self._keychain_pending, self._keychain_version
+            migration = dict(self.notification_service.settings) if self._keychain_migration else None
         try:
-            stored = (self._secret_store.read_all() or {}) if pending else {}
+            stored = (self._secret_store.read_all(version) or {}) if pending else {}
             values = {field: stored[field] for field in pending if stored.get(field)}
             missing = sorted(pending - set(values))
-            if legacy and not missing:
-                self._secret_store.write_all({**values, **legacy})
+            if migration is not None and not missing:
+                self._save_notification_settings({**migration, **values}, generation=generation)
         except Exception as exc:
             denied = keychain_access_denied(exc)
             self._finish_keychain_preload(generation, {}, "denied" if denied else "error",
@@ -2380,11 +2440,6 @@ class RailWatchBridge:
                     settings[f"{channel}_enabled"] = False
             self._keychain_pending = frozenset()
             self._keychain_migration = {}
-            if migrated:
-                try:
-                    self._persist_notification_file(settings)
-                except OSError as exc:
-                    self.log(f"通知凭据已写入钥匙串，但设置文件未能更新：{exc}", "WARN")
             self.notification_service.update_settings(settings)
         if status == "ready":
             self.log("旧版明文通知凭据已迁移到系统钥匙串。" if migrated else "已从系统钥匙串读取通知凭据。", "INFO")
@@ -2392,35 +2447,18 @@ class RailWatchBridge:
             self.log(f"通知设置无法读取，已禁用外部通知通道: {reason}", "WARN")
         self.emit("notificationCredentials", {"status": status, "message": reason})
 
-    def _write_keychain_secrets(self, secrets: Dict[str, str]) -> None:
-        stored = {field: value for field, value in secrets.items() if value}
-        if stored == self._keychain_written:
-            return
-        try:
-            self._secret_store.write_all(stored)
-        except Exception as exc:
-            raise RuntimeError(f"macOS 钥匙串写入失败，通知凭据未保存：{exc}") from exc
-        self._keychain_written = stored
-
-    def _clear_keychain_secrets(self) -> str:
-        """Delete the keychain item after local data is cleared; return a warning, if any."""
+    def _clear_keychain_secrets(self, delete_keychain: bool) -> str:
         if self._secret_store is None:
             return ""
-        with self._settings_lock:
-            busy = bool(self._keychain_pending or self._keychain_migration)
-            self._keychain_generation += 1
-            self._keychain_read_failed = False
-            self._keychain_pending = frozenset()
-            self._keychain_migration = {}
-            self._keychain_written = None
-        if busy:
+        if not delete_keychain:
             # Deleting now could raise a second authorization prompt on the command path.
             return "钥匙串授权尚未完成，系统钥匙串中的通知凭据尚未删除；处理授权弹窗后可再次清除本地数据。"
         try:
             self._secret_store.delete()
         except Exception as exc:
             return f"系统钥匙串中的通知凭据未能删除：{exc}"
-        self._keychain_written = {}
+        finally:
+            self._keychain_write_lock.release()
         return ""
 
     def _monitor_worker(self, config: dict, task=None) -> None:

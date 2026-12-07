@@ -61,6 +61,28 @@ class RailWatchBridgeContractTests(unittest.TestCase):
         self.assertEqual(settings["event_channels"]["payment"], [])
 
     @unittest.skipUnless(os.name == "nt", "DPAPI is available on Windows")
+    def test_dpapi_prefixed_input_is_encrypted_even_when_it_looks_like_a_valid_blob(self):
+        from pathlib import Path
+        from railwatch_bridge import RailWatchBridge
+        from railwatch_preferences import protect_local_secret, unprotect_local_secret
+
+        directory = temp_data_dir(self)
+        bridge = RailWatchBridge(directory)
+        secrets = {"email_password": "dpapi:literal-password", "server_chan_key": protect_local_secret("inner")}
+        bridge.save_preferences(notification_settings=secrets)
+        path = Path(directory, "notification_settings.json")
+        for field, secret in secrets.items():
+            stored = json.loads(path.read_text(encoding="utf-8"))[field]
+            self.assertTrue(stored.startswith("dpapi:"))
+            self.assertNotIn(secret, stored)
+            self.assertEqual(unprotect_local_secret(stored), secret)
+        restored = RailWatchBridge(directory)
+        restored.save_preferences(notification_settings={"email_password": "", "sound_loop": False})
+        reloaded = RailWatchBridge(directory)
+        for field, secret in secrets.items():
+            self.assertEqual(reloaded.notification_service.settings[field], secret)
+
+    @unittest.skipUnless(os.name == "nt", "DPAPI is available on Windows")
     def test_legacy_secret_migration_failure_preserves_settings_and_allows_startup(self):
         import pywintypes
         from railwatch_bridge import RailWatchBridge

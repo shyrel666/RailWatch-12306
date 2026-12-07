@@ -148,7 +148,10 @@ class PreferencePatchTests(unittest.TestCase):
     def test_secret_failure_does_not_change_any_requested_preference(self):
         self.request({"theme": "dark", "close_to_tray": True})
         before = self.bridge.load_preferences()
-        with patch("railwatch_bridge.protect_local_secret", side_effect=RuntimeError("encryption failed")):
+        failure = RuntimeError("encryption failed")
+        store = self.bridge._secret_store
+        with (patch.object(store, "write_all", side_effect=failure) if store is not None else
+              patch("railwatch_bridge.protect_local_secret", side_effect=failure)):
             with self.assertRaisesRegex(RuntimeError, "encryption failed"):
                 self.bridge.save_preferences("light", {"email_password": "secret"}, close_to_tray=False)
         self.assertEqual(self.bridge.load_preferences(), before)

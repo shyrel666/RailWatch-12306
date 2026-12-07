@@ -22,12 +22,11 @@ import threading
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from railwatch_orders import OrderIntent, OrderJournal, OrderResult
+from railwatch_preferences import KEYCHAIN_SERVICE, keychain_account
 from scripts.ci_keychain import use_test_keychain
 from scripts.smoke_profile import install_under_profile, temporary_profile
 
 IS_MACOS = sys.platform == "darwin"
-KEYCHAIN_SERVICE = "org.railwatch.railwatch12306"
-KEYCHAIN_ACCOUNT = "notification-secrets"
 CONFIG = {"from_station_cn": "北京", "to_station_cn": "上海", "date": "2026-09-10",
           "train_code": "G101", "seat_keyword": "二等座", "passengers": "测试乘客"}
 
@@ -53,9 +52,11 @@ def data_directory(home: str) -> Path:
     return Path(home) / ".local" / "share" / "railwatch-12306"
 
 
-def keychain_item_exists() -> bool:
-    found = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT],
-                           capture_output=True, text=True)
+def keychain_item_exists(account=None) -> bool:
+    command = ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE]
+    if account is not None:
+        command.extend(["-a", account])
+    found = subprocess.run(command, capture_output=True, text=True)
     return found.returncode == 0
 
 
@@ -123,7 +124,8 @@ def assert_protected(directory: Path, secret: str):
     assert secret not in stored
     if IS_MACOS:
         assert '"keychain:email_password"' in stored, stored
-        assert keychain_item_exists(), "notification secret is missing from the keychain"
+        account = keychain_account(json.loads(stored)["keychain_version"])
+        assert keychain_item_exists(account), "notification secret is missing from the keychain"
     else:
         assert "dpapi:" in stored
 
@@ -150,12 +152,13 @@ def check_recovery_and_secrets(executable: Path, home: str):
         assert config["ok"] is True
         assert config["result"]["request_mode"] == "conservative"
         assert config["result"]["query_priority"] == "reliability"
+        secret = "rotated-secret" if restart else "runtime-secret"
         prefs = session.request("prefs", "savePreferences",
-                                {"theme": "dark", "notification_settings": {"email_password": "runtime-secret"}})
+                                {"theme": "dark", "notification_settings": {"email_password": secret}})
         assert prefs["ok"] is True, prefs
         assert prefs["result"]["notification_settings"]["email_password"] == ""
         assert prefs["result"]["notification_settings"]["email_password_configured"] is True
-        assert_protected(directory, "runtime-secret")
+        assert_protected(directory, secret)
         start = session.request("start", "startMonitor", {"config": CONFIG, "confirmed": True})
         clear = session.request("clear", "clearLocalData", {"confirmed": True})
         assert start["ok"] is False and clear["ok"] is False
@@ -172,7 +175,8 @@ def check_unreadable_secret(executable: Path, directory: Path, environment: dict
     damaged.update(email_enabled=True)
     if IS_MACOS:
         # The file still names the keychain slot, but the item is gone.
-        subprocess.run(["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT],
+        account = keychain_account(damaged["keychain_version"])
+        subprocess.run(["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account],
                        check=True, capture_output=True)
     else:
         damaged.update(email_password="dpapi:YWJj")

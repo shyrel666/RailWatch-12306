@@ -43,5 +43,7 @@ RailWatch should never upload 12306 cookies, sessions, passwords or local user c
 
 ## ChromeDriver Downloads
 
-- To support domestic users without reliable direct access to Google hosts, automatic ChromeDriver installation requests the third-party `npmmirror` mirror (`registry.npmmirror.com` / `cdn.npmmirror.com`) over HTTPS first and falls back to official Chrome for Testing / `googleapis.com` URLs when needed.
-- Upstream Chrome for Testing manifests do not publish SHA-256 checksums and upstream ChromeDriver binaries are unsigned, so RailWatch validates HTTPS download completion, ZIP extraction, and local `--version` major-version compatibility on a temporary binary before replacing an existing driver. Users requiring stricter provenance can place a manually verified `chromedriver` binary directly in the application data directory.
+- RailWatch may use `npmmirror` metadata to resolve a driver version. It downloads a mirror ZIP only if RailWatch has a built-in SHA-256 checksum for the exact driver version and platform, and checks the ZIP against that checksum before extraction.
+- RailWatch downloads official ZIPs from Google's canonical HTTPS storage URLs and rejects redirects. It verifies transfer integrity using Google's `x-goog-hash` MD5 value and checks its built-in SHA-256 checksum when one is available.
+- Before replacing an existing driver, RailWatch checks that the extracted executable's `--version` output matches the full selected driver version. Users can also place a manually verified ChromeDriver executable directly in the application data directory.
+- When RailWatch starts Chrome without an explicit driver path, Selenium Manager can handle driver resolution and downloads. [Selenium Manager documentation](https://www.selenium.dev/documentation/selenium_manager/#automated-driver-management)

@@ -432,6 +432,9 @@ function RailWatchAppContent({ appearance }: RailWatchAppContentProps) {
         }
         if (isStatusPayload(result)) {
           railwatchStore.getState().applyState(result);
+          if (command === "openLogin" && result.error_message) {
+            message.error(result.error_message);
+          }
           if (environmentOperation) {
             railwatchStore.getState().finishEnvironmentOperation(environmentOperation,
               result.phase === "error" || result.error_message || !result.environment_ready

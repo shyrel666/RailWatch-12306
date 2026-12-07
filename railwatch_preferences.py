@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from typing import Dict, Literal, Mapping, Optional
 
 from railwatch_config_contract import validate_trip_draft
@@ -69,6 +70,17 @@ def keychain_marker(slot: str) -> str:
     return KEYCHAIN_SECRET_PREFIX + slot
 
 
+def next_keychain_version(current: Optional[str]) -> str:
+    # keyring replaces an item by deleting it first. Alternate accounts so the
+    # committed item survives a failed write. The unversioned legacy item uses A.
+    slot = "a" if current is None or current.startswith("b-") else "b"
+    return f"{slot}-{uuid.uuid4().hex}"
+
+
+def keychain_account(version: str, account: str = KEYCHAIN_ACCOUNT) -> str:
+    return account + ".alternate" if version.startswith("b-") else account
+
+
 def _keychain_error_named(exc: BaseException, name: str) -> bool:
     seen: Optional[BaseException] = exc
     while seen is not None:
@@ -83,11 +95,7 @@ def keychain_access_denied(exc: BaseException) -> bool:
 
 
 class MacSecretStore:
-    """Keep every notification secret in ONE generic-password keychain item.
-
-    An ad-hoc signed build is a new keychain client after each upgrade, so
-    every item asks for authorization again; one item means one prompt.
-    """
+    """Group each version in one keychain item so startup needs just one read."""
 
     def __init__(self, backend=None, service: str = KEYCHAIN_SERVICE, account: str = KEYCHAIN_ACCOUNT):
         self._backend = backend
@@ -106,9 +114,9 @@ class MacSecretStore:
             self._backend = Keyring()
         return self._backend
 
-    def read_all(self) -> Optional[Dict[str, str]]:
-        """Return the stored secrets, or None when the item does not exist."""
-        raw = self._keyring().get_password(self.service, self.account)
+    def read_all(self, version: str = "") -> Optional[Dict[str, str]]:
+        """Only return the exact version named by the settings, even after slot reuse."""
+        raw = self._keyring().get_password(self.service, keychain_account(version, self.account))
         if raw is None:
             return None
         try:
@@ -118,21 +126,28 @@ class MacSecretStore:
         if not isinstance(data, dict) or not all(isinstance(key, str) and isinstance(value, str)
                                                  for key, value in data.items()):
             raise ValueError("钥匙串中的通知凭据格式无效。")
-        return data
+        return data if data.pop("keychain_version", "") == version else None
 
-    def write_all(self, secrets: Mapping[str, str]) -> None:
+    def write_all(self, secrets: Mapping[str, str], version: str = "") -> None:
         values = {key: value for key, value in secrets.items() if value}
         if not values:
-            self.delete()
+            self.delete(version)
             return
-        self._keyring().set_password(self.service, self.account, json.dumps(values, ensure_ascii=False))
+        if version:
+            values["keychain_version"] = version
+        self._keyring().set_password(self.service, keychain_account(version, self.account),
+                                     json.dumps(values, ensure_ascii=False))
 
-    def delete(self) -> None:
-        try:
-            self._keyring().delete_password(self.service, self.account)
-        except Exception as exc:
-            if not _keychain_error_named(exc, "NotFound"):
-                raise
+    def delete(self, version: Optional[str] = None) -> None:
+        # A full reset also removes a staged item left by an interrupted commit.
+        accounts = (self.account, self.account + ".alternate") if version is None else (
+            keychain_account(version, self.account),)
+        for account in accounts:
+            try:
+                self._keyring().delete_password(self.service, account)
+            except Exception as exc:
+                if not _keychain_error_named(exc, "NotFound"):
+                    raise
 
 
 def protect_local_secret(value: object, slot: str = "") -> str:
@@ -146,7 +161,7 @@ def protect_local_secret(value: object, slot: str = "") -> str:
         if not slot:
             raise RuntimeError("通知凭据缺少钥匙串字段名，未保存。")
         return keychain_marker(slot)
-    if not secret or secret.startswith(LOCAL_SECRET_PREFIX) or os.name != "nt":
+    if not secret or os.name != "nt":
         return secret
     try:
         import win32crypt

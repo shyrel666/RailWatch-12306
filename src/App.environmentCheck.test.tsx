@@ -18,12 +18,14 @@ vi.mock("./components/Shell", () => ({
 
 const checkEnvironment = vi.fn<() => Promise<RailWatchStatus>>();
 const downloadChromeDriver = vi.fn<() => Promise<{ chromedriver_path: string; chrome_version: string }>>();
+const openLogin = vi.fn<() => Promise<RailWatchStatus>>();
 const getRuntimeInfo = vi.fn<() => Promise<typeof defaultRuntimeInfo>>();
 const loadTripState = vi.fn();
 let emitBridgeEvent: ((event: BridgeEvent) => void) | null = null;
 const command = vi.fn(async (name: string, _payload: Record<string, unknown> = {}) => {
   if (name === "checkEnvironment") return checkEnvironment();
   if (name === "downloadChromeDriver") return downloadChromeDriver();
+  if (name === "openLogin") return openLogin();
   if (name === "getRuntimeInfo") return getRuntimeInfo();
   if (name === "loadTripState") return loadTripState();
   if (name === "loadPreferences") return {
@@ -39,6 +41,7 @@ beforeEach(() => {
   emitBridgeEvent = null;
   checkEnvironment.mockReset().mockResolvedValue({ ...defaultStatus, environment_ready: true });
   downloadChromeDriver.mockReset().mockResolvedValue({ chromedriver_path: "driver", chrome_version: "Chrome 158" });
+  openLogin.mockReset();
   getRuntimeInfo.mockReset().mockResolvedValue(defaultRuntimeInfo);
   loadTripState.mockReset().mockResolvedValue({
     saved_config: defaultConfig, saved_at: null,
@@ -237,6 +240,27 @@ test.each([false, true])("a failed environment result never shows success even w
   expect(checkEnvironment).toHaveBeenCalledTimes(1);
   expect(railwatchStore.getState().status.error_message).toBe("Chrome 驱动不可用");
   expect(screen.queryByText("环境检查完成，运行环境已就绪。")).toBeNull();
+});
+
+test("opening login displays the returned startup error once even after the matching state event", async () => {
+  const error = "打开登录页失败：自动下载匹配的 ChromeDriver 失败。";
+  const failed: RailWatchStatus = {
+    ...defaultStatus, environment_ready: true, phase: "error", error_message: error, status_message: error,
+  };
+  openLogin.mockImplementationOnce(async () => {
+    emitBridgeEvent?.({ event: "state", payload: failed });
+    return failed;
+  });
+  await openApp();
+  act(() => {
+    railwatchStore.getState().applyState({ ...defaultStatus, environment_ready: true });
+    railwatchStore.getState().setActivePage("系统设置");
+  });
+
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开登录" })); });
+
+  expect(openLogin).toHaveBeenCalledTimes(1);
+  expect(screen.getByText(error).closest(".ant-message-notice")).toBeTruthy();
 });
 
 test("environment download progress can be minimized and reopened after changing pages", async () => {
