@@ -9,6 +9,7 @@ from dataclasses import replace
 from unittest.mock import Mock, patch
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
+from gui_12306_0 import TicketMonitor
 from railwatch_bridge import CHROMEDRIVER_PATH
 from railwatch_order_page import OrderPage, ConfirmationOutcome
 from railwatch_orders import OrderIntent, OrderJournal, OrderResult
@@ -198,6 +199,21 @@ class OrderBrowserTests(unittest.TestCase):
     def start_order(self, kind, intent=None):
         button = self.driver.find_element("id", "book" if kind == "regular" else "candidate")
         return getattr(self.page, kind)(button, replace(intent or self.intent, kind=kind))
+
+    def monitored_order(self, directory, alternate):
+        # The monitor persists the uncertain result before propagating cancellation.
+        config = dict(date=self.intent.date, from_station_cn=self.intent.from_station,
+                      to_station_cn=self.intent.to_station, passengers=",".join(self.intent.passengers),
+                      alternate_deadline=self.intent.deadline)
+        task = MonitorTask(config)
+        journal = OrderJournal(Path(directory) / "orders.sqlite3")
+        monitor = TicketMonitor(self.driver, config, stop_check=task.cancel.is_set,
+                                order_journal=journal, run_id=task.run_id)
+        monitor.order_page.allow_fixture = True
+        book = self.driver.find_element("id", "candidate" if alternate else "book")
+        monitor.alternate_flow.find_alternate_button = lambda row, seat: book
+        hit = (self.intent.train_code, self.intent.seat, "", None, book, "alternate" if alternate else "book")
+        return monitor, task, hit
 
     def submit_clicks(self):
         return self.js("return fixture.regularClicks + fixture.alternateClicks")
@@ -469,7 +485,8 @@ class OrderBrowserTests(unittest.TestCase):
         self.assertEqual([order['order_id'] for order in orders], ['EDEMOORDER1'])
         # Far less than the three seconds a tab without any statement is given.
         self.assertLess(time.monotonic() - started - timing['navigation_ms'] / 1000, 1.5)
-        self.assertEqual(set(timing), {'navigation_ms', 'tabs_ms', 'untraveled_ms'})
+        self.assertEqual(set(timing), {'navigation_ms', 'tabs_ms', 'untraveled_ms', 'reason'})
+        self.assertEqual(timing['reason'], 'unfinished_unreadable')
 
     def test_trip_check_cannot_conclude_from_a_page_that_is_not_the_order_tabs(self):
         from railwatch_trip_check import read_existing_orders
@@ -774,13 +791,19 @@ class OrderBrowserTests(unittest.TestCase):
 
     def test_stop_before_alternate_confirmation_preserves_submission_uncertainty(self):
         self.install_alternate_confirmation()
-        def stop_at_confirmation(stage, detail=None):
-            if stage == "alternate_confirm_attempt":
-                raise TaskCancelled()
-        self.page.mark = stop_at_confirmation
-        result = self.page.alternate(self.driver.find_element("id", "candidate"), self.intent)
-        self.assertEqual(result.status, "unknown")
-        self.assertFalse(result.no_order)
+        with tempfile.TemporaryDirectory() as directory:
+            monitor, _, hit = self.monitored_order(directory, alternate=True)
+            mark = monitor.order_page.mark
+            def stop_at_confirmation(stage, detail=None):
+                if stage == "alternate_confirm_attempt":
+                    raise TaskCancelled()
+                mark(stage, detail)
+            monitor.order_page.mark = stop_at_confirmation
+            with self.assertRaises(TaskCancelled):
+                monitor._execute_order(hit)
+            result = monitor.order_journal.pending()["result"]
+            self.assertEqual(result["status"], "unknown")
+            self.assertFalse(result["no_order"])
         self.assertEqual(self.js("return [fixture.alternateClicks,fixture.confirmClicks]"), [1, 0])
 
     def test_deadline_selection_failure_never_submits(self):
@@ -1193,22 +1216,16 @@ class OrderBrowserTests(unittest.TestCase):
             with self.subTest(stop_at=stop_at), tempfile.TemporaryDirectory() as directory:
                 self.setUp()
                 alternate = stop_at == '#toPayBtn'
-                if alternate:
-                    self.intent = replace(self.intent, kind='alternate')
-                journal = OrderJournal(Path(directory) / 'orders.sqlite3')
-                task = MonitorTask({})
-                journal.begin(task.run_id, self.intent, {})
-                self.page.mark = lambda stage, detail=None: journal.mark(task.run_id, stage, self.intent.intent_id, detail)
-                self.page.stop = task.cancel.is_set
-                find_button = self.page.button
+                monitor, task, hit = self.monitored_order(directory, alternate)
+                journal = monitor.order_journal
+                find_button = monitor.order_page.button
                 cancel_id = [None]
                 def button(selectors):
                     element = find_button(selectors)
                     if element is not None and selectors == (stop_at,):
                         cancel_id[0] = element.id
                     return element
-                self.page.button = button
-                book = self.driver.find_element('id','candidate' if alternate else 'book')
+                monitor.order_page.button = button
                 execute = self.driver.execute
                 def cancel_after_click(command, params=None):
                     value = execute(command, params)
@@ -1217,18 +1234,18 @@ class OrderBrowserTests(unittest.TestCase):
                     return value
                 self.driver.execute = cancel_after_click
                 try:
-                    with guard_browser(self.driver, task, lambda: None):
-                        result = self.page.alternate(book, self.intent) if alternate else self.page.regular(book, self.intent)
+                    with guard_browser(self.driver, task, lambda: None), self.assertRaises(TaskCancelled):
+                        monitor._execute_order(hit)
                 finally:
                     self.driver.execute = execute
-                self.assertEqual(result.status, 'unknown')
-                journal.record(self.intent, result)
-                self.assertEqual(OrderJournal(journal.filename).pending()['result']['status'], 'unknown')
-                self.assertFalse(journal.claim_resume('resume', self.intent.intent_id))
+                pending = OrderJournal(journal.filename).pending()
+                self.assertEqual(pending['result']['status'], 'unknown')
+                intent = OrderIntent.from_dict(pending['intent'])
+                self.assertFalse(journal.claim_resume('resume', intent.intent_id))
                 self.assertEqual(self.js('return [fixture.regularClicks,fixture.confirmClicks,fixture.alternateClicks]'),
                                  [0 if alternate else 1,expected_confirm,1 if alternate else 0])
                 if expected_confirm or alternate:
-                    reconciled = OrderPage(self.driver, allow_fixture=True).result(self.intent, submitted=True)
+                    reconciled = OrderPage(self.driver, allow_fixture=True).result(intent, submitted=True)
                     self.assertEqual(reconciled.status, 'pending_payment')
 
     def test_batch_seat_selection_validates_every_passenger_before_changes(self):
