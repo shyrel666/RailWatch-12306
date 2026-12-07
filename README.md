@@ -20,7 +20,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/images/dashboard-v1.1.0.png" alt="RailWatch v1.1.0 仪表盘：当前行程、下一步与购票日历（演示数据）" width="100%">
+  <img src="docs/images/dashboard-v1.1.1.png" alt="RailWatch v1.1.1 仪表盘：当前行程、下一步与购票日历（演示数据）" width="100%">
 </p>
 
 把行程填好，剩下的交给 RailWatch：它在起售时刻准点查询，有票自动提交，无票自动候补，拿到订单号后持续跟踪状态，需要你付款时第一时间提醒。登录和支付始终在 12306 官方页面完成，所有数据只保存在你的电脑上。
@@ -57,7 +57,7 @@
     </td>
     <td valign="top">
       <h3>安全可控</h3>
-      不需要把账号密码交给工具，不做任何统计上报。登录核验和支付由你在官方页面完成，配置与记录只存在本机。
+      登录核验和支付由你在官方页面完成，配置与记录保存在本机。RailWatch 本身不收集使用统计。驱动工具和外部通知的数据使用见<a href="PRIVACY.md">隐私说明</a>。
     </td>
   </tr>
 </table>
@@ -80,15 +80,15 @@
 <table>
   <tr>
     <td width="33%" align="center" valign="top">
-      <a href="docs/images/trip-setup-v1.1.0.png"><img src="docs/images/trip-setup-v1.1.0.png" alt="行程设置" width="100%"></a>
+      <a href="docs/images/trip-setup-v1.1.1.png"><img src="docs/images/trip-setup-v1.1.1.png" alt="行程设置" width="100%"></a>
       <br><sub><b>行程设置</b> · 路线、席别、乘客与策略</sub>
     </td>
     <td width="33%" align="center" valign="top">
-      <a href="docs/images/monitor-v1.1.0.png"><img src="docs/images/monitor-v1.1.0.png" alt="购票监控（深色主题）" width="100%"></a>
+      <a href="docs/images/monitor-v1.1.1.png"><img src="docs/images/monitor-v1.1.1.png" alt="购票监控（深色主题）" width="100%"></a>
       <br><sub><b>购票监控</b> · 实时查询结果（深色主题）</sub>
     </td>
     <td width="33%" align="center" valign="top">
-      <a href="docs/images/order-center-v1.1.0.png"><img src="docs/images/order-center-v1.1.0.png" alt="订单中心" width="100%"></a>
+      <a href="docs/images/order-center-v1.1.1.png"><img src="docs/images/order-center-v1.1.1.png" alt="订单中心" width="100%"></a>
       <br><sub><b>订单中心</b> · 订单状态与候补详情</sub>
     </td>
   </tr>
@@ -175,7 +175,13 @@
 <details>
 <summary><b>ChromeDriver 从哪里下载？</b></summary>
 
-点击「检查环境」或「下载 ChromeDriver」时，RailWatch 会按本机 Chrome 主版本选择驱动。已内置该版本和平台 SHA-256 摘要时，可从国内镜像下载并校验。其他版本直接从 Google 官方 HTTPS 地址下载并校验对象完整性。安装前还会核对驱动报告的完整版本号。如需离线或使用自备驱动，也可将对应版本的 `chromedriver.exe`（Windows）或 `chromedriver`（macOS）直接放入应用数据目录。
+点击「检查环境」或「下载 ChromeDriver」时，RailWatch 会按本机 Chrome 主版本选择驱动。已内置该版本和平台 SHA-256 摘要时，可从国内镜像下载并校验。其他版本直接从 Google 官方 HTTPS 地址下载并校验对象完整性。安装前还会核对驱动报告的完整版本号。如需离线或使用自备驱动，也可将对应版本的 `chromedriver.exe`（Windows）或 `chromedriver`（macOS）直接放入应用数据目录，再点击「检查环境」。未指定可用驱动时，Selenium Manager 也可能查找或下载驱动。
+</details>
+
+<details>
+<summary><b>通知设置无法读取，如何恢复？</b></summary>
+
+如果文件被占用，解除占用后再次保存，RailWatch 会先读回原设置。如果提示配置损坏或凭据无法解密，请重新填写通知设置并保存。手动删除损坏的 `notification_settings.json` 后也可以直接保存，无需重启。
 </details>
 
 ## 参与贡献
