@@ -4,6 +4,7 @@ import time
 from urllib.parse import urlparse
 
 from railwatch_alternate_plan import AlternateChoice, AlternatePlan
+from railwatch_dates import current_confirmed_dates
 from railwatch_policies import rate_bounds
 from railwatch_selectors import ACTION_READY_JS
 from railwatch_seats import alternate_seat_codes
@@ -77,7 +78,7 @@ class AlternateEditor:
         return data
 
     def _click(self, button):
-        if self.page.stop():
+        if self.page.action_stopped():
             from railwatch_task import TaskCancelled
             raise TaskCancelled()
         button.click()
@@ -101,6 +102,10 @@ class AlternateEditor:
         if remaining > 0:
             self.page.wait(remaining)
 
+    def _date_allowed(self, travel_date):
+        dates = current_confirmed_dates(self.config, time.time())
+        return dates is None or travel_date in dates
+
     def select_date(self, travel_date):
         current = self.read()
         previous_root = None
@@ -114,6 +119,8 @@ class AlternateEditor:
             self._wait_query()
             # Changing the date requests official inventory. Use the page's own
             # control and normal cadence; never call its private request helpers.
+            if not self._date_allowed(travel_date):
+                raise ValueError("候补日期已失效，请重新核对行程")
             self._click(choices[0]["button"])
             self.last_query = time.monotonic()
         def ready():
@@ -146,6 +153,8 @@ class AlternateEditor:
     def verify_open(self, choices):
         expected = set(choices)
         for travel_date in dict.fromkeys(choice.date for choice in choices):
+            if not self._date_allowed(travel_date):
+                raise ValueError("候补日期已失效，请重新核对行程")
             data = self.select_date(travel_date)
             selected = [choice for choice, row in self.entries(data) if row["selected"]]
             if len(selected) != len(set(selected)) or set(selected) != {c for c in expected if c.date == travel_date}:
@@ -177,6 +186,8 @@ class AlternateEditor:
         for travel_date in plan.dates:
             if len(chosen) >= plan.limit or time.monotonic() - started >= self.config.get("date_scan_budget_seconds", 30):
                 break
+            if not self._date_allowed(travel_date):
+                continue
             data = self.select_date(travel_date)
             rows = self.entries(data)
             selected = [choice for choice, row in rows if row["selected"]]
@@ -190,6 +201,8 @@ class AlternateEditor:
                 current = [(choice, row) for choice, row in self.entries(self.read()) if choice == candidate]
                 if len(current) != 1 or not current[0][1]["enabled"] or current[0][1]["selected"]:
                     raise ValueError("候补组合在添加前已改变")
+                if not self._date_allowed(candidate.date):
+                    raise ValueError("候补日期已失效，请重新核对行程")
                 self._click(current[0][1]["button"])
                 if not self.page.poll(lambda: any(choice == candidate and row["selected"]
                                                   for choice, row in self.entries(self.read()))):

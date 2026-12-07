@@ -235,7 +235,7 @@ for(const [area,target,regular] of [['normal_passenger_id','normal-selected',tru
 el('book').onclick=()=>show('regular');el('candidate').onclick=()=>{fixture.kind='alternate';show('candidate-form');};
 function record(){
  for(const id of ['regular','candidate-form','dialog'])el(id).classList.add('hidden');
- const item=make('div',undefined,'order-item');const heading=make('div',(fixture.kind==='alternate'?'候补单号':'订单号')+'：E123456 ','order-item-hd');if(fixture.kind==='regular')heading.append(make('span','待支付','order-status'));item.append(heading,make('p',`${data.train_code} ${data.date} ${data.from_station} ${data.to_station} ${data.seat}`));
+ const item=make('div',undefined,'order-item');const heading=make('div',(fixture.kind==='alternate'?'候补单号':'订单号')+'：E123456 ','order-item-hd');if(fixture.kind==='regular')heading.append(make('span','待支付','order-status'));item.append(heading,make('p',`${data.train_code}次 ${data.date} ${data.from_station} ${data.to_station} ${data.seat}`));
  if(fixture.kind==='alternate'){
   const cards=make('div',undefined,'ticket-card-list');
   for(const c of fixture.choices){

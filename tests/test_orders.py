@@ -13,7 +13,7 @@ from railwatch_bridge import RailWatchBridge
 from railwatch_orders import OrderIntent, OrderJournal, OrderResult
 from railwatch_order_page import OrderPage, seat_label
 from railwatch_time import ServerTimeSync, resolve_sale_timestamp
-from railwatch_task import MonitorTask
+from railwatch_task import MonitorTask, TaskCancelled
 
 
 CONFIG = {"date": "2026-09-10", "from_station_cn": "北京", "to_station_cn": "上海",
@@ -356,6 +356,122 @@ class JournalTests(unittest.TestCase):
         restarted.record(original, OrderResult("pending_payment", order_id="E123456", evidence={"matched": True}))
         with self.assertRaises(RuntimeError): restarted.begin("second", intent(), CONFIG)
 
+    def test_bound_id_blocks_resume_and_every_submission_marker(self):
+        original = intent()
+        self.journal.begin("first", original, CONFIG)
+        self.journal.record(original, OrderResult("pending_payment", order_id="E1", evidence={"matched": True}))
+        self.journal.record(original, OrderResult("unknown"))
+        self.addCleanup(self.journal.release_resume, "resume", original.intent_id)
+        self.assertFalse(self.journal.claim_resume("resume", original.intent_id))
+        for stage in ("prefill_submit", "regular_submit", "regular_confirm_attempt"):
+            with self.subTest(stage=stage), self.assertRaises(RuntimeError):
+                self.journal.mark("first", stage, original.intent_id)
+
+    def test_binding_after_claim_blocks_waitlist_submission_and_confirmation(self):
+        for stage in ("alternate_submit", "alternate_confirm_attempt"):
+            with self.subTest(stage=stage):
+                journal = OrderJournal(Path(self.temp.name) / f"{stage}.sqlite3")
+                original = intent("alternate")
+                journal.begin("first", original, CONFIG)
+                self.assertTrue(journal.claim_resume("resume", original.intent_id))
+                self.addCleanup(journal.release_resume, "resume", original.intent_id)
+                if stage == "alternate_confirm_attempt":
+                    journal.mark("resume", "alternate_submit", original.intent_id)
+                OrderJournal(journal.filename).record(original, OrderResult(
+                    "pending_payment", order_id="E1", evidence={"matched": True}))
+                with self.assertRaises(RuntimeError):
+                    journal.mark("resume", stage, original.intent_id)
+
+    def test_confirmation_retry_rechecks_order_id_after_click_receipt(self):
+        original = intent()
+        self.journal.begin("first", original, CONFIG)
+        self.journal.mark("first", "regular_submit", original.intent_id)
+        page = OrderPage(Mock(), mark=lambda stage: self.journal.mark("first", stage, original.intent_id))
+        page.result = Mock(return_value=OrderResult("unknown"))
+        def receipt(script, token, action):
+            if action == "read":
+                self.journal.record(original, OrderResult("pending_payment", order_id="E1", evidence={"matched": True}))
+                return False
+            return True
+        page.driver.execute_script.side_effect = receipt
+        page._click_regular_confirmation(Mock(), original)
+        self.assertEqual([call.args[-1] for call in page.driver.execute_script.call_args_list], ["observe", "read"])
+
+    def resume(self, page):
+        bridge = RailWatchBridge(self.temp.name)
+        self.addCleanup(bridge.notification_service.close)
+        pending = bridge.order_journal.pending()
+        bridge._task = task = MonitorTask(pending["config"])
+        with patch.object(bridge, "_ensure_driver", return_value=Mock()), patch.object(bridge, "_start_monitor_heartbeat"), \
+                patch.object(bridge, "_handle_human_action"), patch.object(bridge, "_observe_order"), \
+                patch.object(bridge, "_notify_async"), patch("railwatch_bridge.OrderPage", return_value=page):
+            bridge._resume_order_worker(task, pending)
+        return bridge
+
+    def test_bound_order_on_ready_form_is_only_reconciled(self):
+        original = intent()
+        self.journal.begin("first", original, CONFIG)
+        self.journal.record(original, OrderResult("pending_payment", order_id="E1", evidence={"matched": True}))
+        page = Mock()
+        page.snapshot.return_value = {"formReady": True}
+        page.result.return_value = page.reconcile.return_value = OrderResult("unknown")
+        self.resume(page)
+        page.regular.assert_not_called()
+        self.assertEqual(page.reconcile.call_args.kwargs["known_id"], "E1")
+
+    def test_expired_resume_only_reconciles_submitted_waitlist(self):
+        original = intent("alternate")
+        self.journal.begin("first", original, {**CONFIG, "auto_stop_at": "2026-09-09T10:00:00+08:00"})
+        self.journal.mark("first", "alternate_submit", original.intent_id)
+        page = Mock()
+        page.snapshot.return_value = {"formReady": True}
+        page.result.return_value = page.reconcile.return_value = OrderResult("unknown")
+        with patch("railwatch_bridge.time.time", return_value=2_000_000_000):
+            self.resume(page)
+        page.wait_result.assert_not_called()
+        page.alternate.assert_not_called()
+        page.reconcile.assert_called_once()
+
+    def test_cancelled_resume_releases_orphan_for_review(self):
+        original = intent("alternate")
+        self.journal.begin("first", original, CONFIG)
+        page = Mock()
+        page.snapshot.return_value = {"formReady": True}
+        page.result.return_value = OrderResult("unknown")
+        page.alternate.side_effect = TaskCancelled()
+        self.resume(page)
+        self.assertEqual(self.journal.pending()["result"]["status"], "unknown")
+        self.journal.dismiss(original.intent_id)
+
+    def test_resume_binds_unfinished_choices_and_narrows_new_train_windows(self):
+        from railwatch_alternate_plan import AlternateChoice
+        cfg = {**CONFIG, "alternate_mode": "multiple", "_alternate_dates": [CONFIG["date"], "2026-09-11"],
+               "alternate_accept_new_trains": True, "alternate_new_train_windows": [
+                   {"date": day, "start_hour": 8, "end_hour": 22} for day in (CONFIG["date"], "2026-09-11")]}
+        original = OrderIntent.from_config(cfg, "G101", "二等座", "alternate")
+        self.journal.begin("first", original, cfg)
+        self.journal.record(original, OrderResult("verification"))
+        first = AlternateChoice.from_intent(original)
+        selected = replace(original, choices=(first, replace(first, train_code="G102")))
+        self.assertTrue(self.journal.claim_resume("owner", original.intent_id))
+        try:
+            with self.assertRaises(RuntimeError):
+                OrderJournal(self.path).bind_alternatives(selected.for_choice_dates())
+        finally:
+            self.journal.release_resume("owner", original.intent_id)
+        page = OrderPage(Mock())
+        page.snapshot = Mock(return_value={"formReady": True, "details": [{}]})
+        page._wait_people_result = Mock(return_value=OrderResult("verification", "已绑定组合"))
+        with patch("railwatch_alternate_editor.AlternateEditor") as editor, \
+                patch("railwatch_bridge.time.time", return_value=1_788_912_000):  # 2026-09-09 Beijing
+            editor.return_value.populate.return_value = selected
+            self.resume(page)
+        editor.assert_called_once_with(page, cfg)
+        saved = self.journal.pending()
+        self.assertEqual(OrderIntent.from_dict(saved["intent"]), selected.for_choice_dates())
+        self.assertEqual(saved["result"]["reason"], "已绑定组合")
+        self.assertFalse(self.journal.submission_started(original.intent_id))
+
     def test_order_snapshot_excludes_runtime_maintenance_preference(self):
         working_config = {**CONFIG, "maintenance_sleep": True}
         self.journal.begin("first", intent(), working_config)
@@ -546,6 +662,62 @@ class DecisionTests(unittest.TestCase):
                                      order_journal=self.journal, run_id="test", on_order=lambda *args: self.events.append(args),
                                      human_action_callback=self.humans.append)
         self.hit = ("G101", "二等座", "有", Mock(), Mock(), "book")
+
+    def test_waitlist_lookup_exception_leaves_dismissible_result(self):
+        self.monitor.alternate_flow.find_alternate_button = Mock(side_effect=RuntimeError("定位失败"))
+        self.assertTrue(self.monitor._execute_order((*self.hit[:-1], "alternate")))
+        pending = self.journal.pending()
+        self.assertEqual(pending["result"]["status"], "unknown")
+        self.journal.dismiss(pending["intent"]["intent_id"])
+        self.assertIsNone(self.journal.pending())
+
+    def test_cancelled_waitlist_click_records_unknown_before_propagating(self):
+        button = Mock()
+        button.click.side_effect = TaskCancelled()
+        self.monitor.alternate_flow.find_alternate_button = Mock(return_value=button)
+        with self.assertRaises(TaskCancelled):
+            self.monitor._execute_order((*self.hit[:-1], "alternate"))
+        self.assertEqual(self.journal.pending()["result"]["status"], "unknown")
+        self.assertEqual(self.events[-1][1].status, "unknown")
+
+    def test_deadline_before_intent_blocks_booking(self):
+        self.monitor._auto_stop_ts = 100
+        self.monitor.notify = Mock()
+        self.monitor.submit_flow.try_auto_submit = Mock(return_value=OrderResult("unknown"))
+        with patch("gui_12306_0.time.time", return_value=100):
+            self.assertTrue(self.monitor._execute_order(self.hit))
+        self.monitor.submit_flow.try_auto_submit.assert_not_called()
+        self.assertEqual(self.journal.run_events("test"), [])
+
+    def test_deadline_during_order_blocks_next_click(self):
+        for stage in ("submitting", "regular_submit", "regular_confirm_attempt"):
+            with self.subTest(stage=stage):
+                now = [99]
+                journal = OrderJournal(Path(self.temp.name) / f"{stage}.sqlite3")
+                monitor = TicketMonitor(Mock(), CONFIG, order_journal=journal, run_id=stage,
+                                        log_callback=Mock(), notify_callback=Mock(), human_action_callback=Mock())
+                monitor._auto_stop_ts = 100
+                monitor.row_parser.selected_route = Mock(return_value=None)
+                def expire(marker):
+                    if marker == stage:
+                        now[0] = 100
+                def advance(marker, detail=None):
+                    monitor._mark(marker, detail)
+                    expire(marker)
+                monitor.on_order = lambda _, result: expire(result.status)
+                page = monitor.order_page
+                page.mark = advance
+                page.snapshot = lambda: {"formReady": True}
+                page.wait_people = page.prepare_people = page.select_regular_seats = page.verify_form = lambda _: True
+                page._post_submit = Mock(return_value=OrderResult("unknown"))
+                book, submit, confirm = Mock(), Mock(), Mock()
+                page.button = lambda selectors: submit if selectors == ("#submitOrder_id",) else confirm
+                with patch("gui_12306_0.time.time", side_effect=lambda: now[0]):
+                    monitor._execute_order((*self.hit[:4], book, "book"))
+                self.assertEqual((book.click.called, submit.click.called, confirm.click.called),
+                                 (stage != "submitting", stage == "regular_confirm_attempt", False))
+                if stage != "submitting":
+                    self.assertEqual(journal.pending()["result"]["status"], "unknown")
 
     def test_order_uses_selected_row_stations_and_preserves_query_config(self):
         self.monitor.row_parser.selected_route = Mock(return_value=('北京丰台', '上海虹桥'))
@@ -791,6 +963,56 @@ class OrderResultWaitingTests(unittest.TestCase):
         candidate.click.assert_called_once()
         submit.click.assert_called_once()
         self.page.driver.get.assert_not_called()
+
+    def test_alternate_submission_does_not_read_an_unconfirmed_tab_after_cleanup_failure(self):
+        from selenium.common.exceptions import InvalidSessionIdException
+        from railwatch_task import BrowserTabRestoreError, restore_browser_tab
+
+        session_error = InvalidSessionIdException("browser session closed")
+        primary = ValueError("failed while reading the order")
+        cleanup_driver = Mock()
+        cleanup_driver.execute.side_effect = session_error
+        restore_browser_tab(cleanup_driver, "original", None, primary_error=primary)
+
+        cases = (
+            (BrowserTabRestoreError("restore failed"), "未能恢复原订单标签页"),
+            (session_error, "受控浏览器会话已失效"),
+            (primary, "受控浏览器会话已失效"),
+        )
+        for error, message in cases:
+            with self.subTest(error=type(error).__name__):
+                self.page.snapshot = lambda: snapshot(orders=[], details=[{}])
+                self.page.prepare_people = Mock(return_value=True)
+                self.page.set_deadline = Mock(return_value=True)
+                self.page.verify_form = Mock(return_value=True)
+                self.page.button = Mock(return_value=Mock())
+                self.page.wait_result = Mock(side_effect=error)
+                self.page.result = Mock()
+
+                result = self.page.alternate(None, intent("alternate"))
+
+                self.assertEqual(result.status, "unknown")
+                self.assertIn(message, result.reason)
+                self.assertFalse(result.no_order)
+                self.assertFalse(result.can_fallback)
+                self.page.button.return_value.click.assert_called_once()
+                self.page.result.assert_not_called()
+                self.page.driver.get.assert_not_called()
+
+    def test_alternate_session_loss_before_submission_requires_browser_reopen_without_rereading(self):
+        from selenium.common.exceptions import InvalidSessionIdException
+
+        candidate = Mock()
+        candidate.click.side_effect = InvalidSessionIdException("browser session closed")
+        self.page.result = Mock()
+        self.page.wait_result = Mock()
+
+        result = self.page.alternate(candidate, intent("alternate"))
+
+        self.assertEqual(result.status, "verification")
+        self.assertIn("尚未点击提交", result.reason)
+        self.page.result.assert_not_called()
+        self.page.wait_result.assert_not_called()
 
     def test_unrecognized_page_times_out_without_authorizing_fallback(self):
         for kind in ("regular", "alternate"):

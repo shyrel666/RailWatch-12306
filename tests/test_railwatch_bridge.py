@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from scripts.keychain_isolation import isolate_system_keychain
 
@@ -328,21 +328,35 @@ class RailWatchBridgeContractTests(unittest.TestCase):
         self.assertFalse(state["login_ready"])
         self.assertIn("登录页面已打开", state["status_message"])
 
-    def test_check_login_marks_ready_when_12306_session_is_valid(self):
+    def test_check_login_marks_ready_and_restores_the_exact_script_timeout(self):
         from railwatch_bridge import RailWatchBridge
 
-        class FakeDriver:
-            def set_script_timeout(self, value): pass
-            def execute_async_script(self, script):
-                return "ok"
-
         bridge = RailWatchBridge(data_dir=temp_data_dir(self), event_callback=lambda event: None)
-        bridge.driver = FakeDriver()
+        for previous_timeout in (0, 1001, None):
+            with self.subTest(previous_timeout=previous_timeout):
+                timeouts = {"script": previous_timeout, "pageLoad": 15000, "implicit": 100}
 
-        state = bridge.check_login()
+                def execute(command, params=None):
+                    if command == "getTimeouts":
+                        return {"value": dict(timeouts)}
+                    self.assertEqual(command, "setTimeouts")
+                    timeouts.update(params)
 
-        self.assertTrue(state["login_ready"])
-        self.assertEqual(state["status_message"], "登录已验证")
+                def run_probe(_script):
+                    self.assertEqual(timeouts["script"], 5000)
+                    return "ok"
+
+                driver = Mock()
+                driver.execute.side_effect = execute
+                driver.set_script_timeout.side_effect = lambda seconds: execute("setTimeouts", {"script": seconds * 1000})
+                driver.execute_async_script.side_effect = run_probe
+                bridge.driver = driver
+
+                state = bridge.check_login()
+
+                self.assertTrue(state["login_ready"])
+                self.assertEqual(state["status_message"], "登录已验证")
+                self.assertEqual(timeouts, {"script": previous_timeout, "pageLoad": 15000, "implicit": 100})
 
     def test_check_login_rejects_missing_browser_session(self):
         from railwatch_bridge import RailWatchBridge
@@ -357,22 +371,17 @@ class RailWatchBridgeContractTests(unittest.TestCase):
     def test_check_login_uses_async_script_not_sync_script(self):
         from railwatch_bridge import RailWatchBridge
 
-        class PromiseStyleDriver:
-            """Mimics WebDriver: execute_script returns the unresolved value, only execute_async_script resolves."""
-
-            def execute_script(self, script):
-                return {}
-
-            def set_script_timeout(self, value): pass
-            def execute_async_script(self, script):
-                return "ok"
-
+        driver = Mock()
+        driver.execute.return_value = {"value": {"script": 3000}}
+        driver.execute_script.return_value = {}
+        driver.execute_async_script.return_value = "ok"
         bridge = RailWatchBridge(data_dir=temp_data_dir(self), event_callback=lambda event: None)
-        bridge.driver = PromiseStyleDriver()
+        bridge.driver = driver
 
         state = bridge.check_login()
 
         self.assertTrue(state["login_ready"])
+        driver.execute_script.assert_not_called()
 
     def test_login_check_reports_expired_unknown_and_closed_sessions(self):
         from railwatch_bridge import RailWatchBridge
@@ -383,16 +392,63 @@ class RailWatchBridgeContractTests(unittest.TestCase):
             bridge = RailWatchBridge(tmp)
             for reply, expected in [("expired", "未完成或已失效"), ("unknown", "暂时无法确认")]:
                 bridge.driver = Mock()
+                bridge.driver.execute.return_value = {"value": {"script": 3000}}
                 bridge.driver.execute_async_script.return_value = reply
                 state = bridge.check_login()
                 self.assertFalse(state["login_ready"])
                 self.assertIn(expected, state["status_message"])
                 bridge.driver.execute_async_script.assert_called_once_with(LOGIN_CHECK_JS)
                 bridge.driver.set_script_timeout.assert_called_once_with(5)
-            bridge.driver.execute_async_script.side_effect = InvalidSessionIdException()
+                self.assertEqual(bridge.driver.execute.call_args_list, [
+                    call("getTimeouts"), call("setTimeouts", {"script": 3000}),
+                ])
+            driver = bridge.driver
+            driver.execute.reset_mock()
+            driver.execute.side_effect = [{"value": {"script": 3000}}, RuntimeError("restore failed")]
+            driver.execute_async_script.side_effect = InvalidSessionIdException()
             state = bridge.check_login()
             self.assertIn("浏览器已关闭", state["status_message"])
             self.assertIsNone(bridge.driver)
+            self.assertEqual(driver.execute.call_args_list, [
+                call("getTimeouts"), call("setTimeouts", {"script": 3000}),
+            ])
+
+    def test_login_check_restores_script_timeout_after_a_probe_error(self):
+        from railwatch_bridge import RailWatchBridge
+        from selenium.common.exceptions import TimeoutException
+
+        bridge = RailWatchBridge(data_dir=temp_data_dir(self))
+        bridge.driver = Mock()
+        bridge.driver.execute.return_value = {"value": {"script": 3000}}
+        probe_error = TimeoutException("probe failed")
+        bridge.driver.execute_async_script.side_effect = probe_error
+
+        with self.assertRaises(TimeoutException) as raised:
+            bridge._verify_login_session()
+
+        self.assertIs(raised.exception, probe_error)
+        self.assertEqual(bridge.driver.execute.call_args_list, [
+            call("getTimeouts"), call("setTimeouts", {"script": 3000}),
+        ])
+
+    def test_login_check_restores_script_timeout_when_setting_it_fails(self):
+        from railwatch_bridge import RailWatchBridge
+        from selenium.common.exceptions import WebDriverException
+
+        bridge = RailWatchBridge(data_dir=temp_data_dir(self))
+        driver = bridge.driver = Mock()
+        driver.execute.return_value = {"value": {"script": None}}
+        set_error = WebDriverException("setting timeout failed")
+        driver.set_script_timeout.side_effect = set_error
+
+        with self.assertRaises(WebDriverException) as raised:
+            bridge._verify_login_session()
+
+        self.assertIs(raised.exception, set_error)
+        driver.execute_async_script.assert_not_called()
+        self.assertEqual(driver.execute.call_args_list, [
+            call("getTimeouts"), call("setTimeouts", {"script": None}),
+        ])
 
     def test_analyze_query_refuses_while_monitoring(self):
         from railwatch_bridge import RailWatchBridge
@@ -565,17 +621,12 @@ class RailWatchBridgeContractTests(unittest.TestCase):
             def __init__(self):
                 self.handles = ["payment-tab"]
                 self.current_window_handle = "payment-tab"
-                self.switch_to = SimpleNamespace(new_window=self.new_window, window=self.switch_window)
+                self.switch_to = SimpleNamespace(window=self.switch_window)
                 self.closed = []
 
             @property
             def window_handles(self):
                 return list(self.handles)
-
-            def new_window(self, kind):
-                assert kind == "tab"
-                self.handles.append("probe-tab")
-                self.current_window_handle = "probe-tab"
 
             def switch_window(self, handle):
                 assert handle in self.handles
@@ -587,6 +638,12 @@ class RailWatchBridgeContractTests(unittest.TestCase):
                 self.current_window_handle = self.handles[0] if self.handles else ""
 
             def execute(self, command, params=None):
+                if command == "newWindow":
+                    assert params == {"type": "tab"}
+                    self.handles.append("probe-tab")
+                    return {"value": {"handle": "probe-tab"}}
+                assert command == "switchToWindow"
+                self.switch_window(params["handle"])
                 return {"value": None}
 
             def execute_cdp_cmd(self, cmd, params):
@@ -785,7 +842,6 @@ class RailWatchBridgeContractTests(unittest.TestCase):
             holder.result(timeout=3)
 
     def test_probe_known_order_caps_processing_queue_wait_and_closes_temp_tab(self):
-        from types import SimpleNamespace
         from railwatch_order_page import OrderPage
         from railwatch_orders import OrderIntent
 
@@ -795,7 +851,6 @@ class RailWatchBridgeContractTests(unittest.TestCase):
             def __init__(self):
                 self.handles = ["payment-tab"]
                 self.current_window_handle = "payment-tab"
-                self.switch_to = SimpleNamespace(new_window=self.new_window, window=self.switch_window)
                 self.closed = []
                 self.visited = []
 
@@ -803,12 +858,13 @@ class RailWatchBridgeContractTests(unittest.TestCase):
             def window_handles(self):
                 return list(self.handles)
 
-            def new_window(self, kind):
-                self.handles.append("probe-tab")
-                self.current_window_handle = "probe-tab"
-
-            def switch_window(self, handle):
-                self.current_window_handle = handle
+            def execute(self, command, params=None):
+                if command == "newWindow":
+                    self.handles.append("probe-tab")
+                    return {"value": {"handle": "probe-tab"}}
+                assert command == "switchToWindow"
+                self.current_window_handle = params["handle"]
+                return {"value": None}
 
             def close(self):
                 self.closed.append(self.current_window_handle)
@@ -840,8 +896,56 @@ class RailWatchBridgeContractTests(unittest.TestCase):
         self.assertEqual(driver.window_handles, ["payment-tab"])
         self.assertEqual(driver.current_window_handle, "payment-tab")
 
+    def test_probe_cleans_up_after_switch_failure_and_preserves_cancellation(self):
+        import threading
+        from railwatch_order_page import OrderPage
+        from railwatch_task import MonitorTask, TaskCancelled, guard_browser
+
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                task = MonitorTask({})
+                driver = Mock(current_window_handle="original", window_handles=["other", "original"])
+                page = OrderPage(driver, stop=task.cancel.is_set)
+                page.reconcile = Mock()
+                switch_error = RuntimeError("first switch failed")
+                attempted_switches = []
+
+                def execute(command, params=None):
+                    if command == "newWindow":
+                        driver.window_handles.append("temporary")
+                        if cancel:
+                            task.cancel.set()
+                        return {"value": {"handle": "temporary"}}
+                    self.assertEqual(command, "switchToWindow")
+                    handle = params["handle"]
+                    attempted_switches.append(handle)
+                    if not cancel and len(attempted_switches) == 1:
+                        raise switch_error
+                    driver.current_window_handle = handle
+                    return {"value": None}
+
+                def close():
+                    self.assertEqual(driver.current_window_handle, "temporary")
+                    if cancel:
+                        raise RuntimeError("close failed")
+                    driver.window_handles.remove("temporary")
+
+                driver.execute.side_effect = execute
+                driver.close.side_effect = close
+                with guard_browser(driver, task, lambda: None, call_lock=threading.RLock()):
+                    with self.assertRaises(TaskCancelled if cancel else RuntimeError) as error:
+                        page.probe_known_order(None, "mock-order")
+
+                if cancel:
+                    self.assertIn("未能关闭临时浏览器标签页", error.exception.__notes__)
+                else:
+                    self.assertIs(error.exception, switch_error)
+                    self.assertNotIn("temporary", driver.window_handles)
+                self.assertEqual(driver.current_window_handle, "original")
+                self.assertIn("other", driver.window_handles)
+                page.reconcile.assert_not_called()
+
     def test_probe_submitted_alternate_is_not_truncated_by_background_probe_cap(self):
-        from types import SimpleNamespace
         from railwatch_order_page import OrderPage
         from railwatch_orders import OrderIntent
 
@@ -851,7 +955,6 @@ class RailWatchBridgeContractTests(unittest.TestCase):
             def __init__(self):
                 self.handles = ["checkout-tab"]
                 self.current_window_handle = "checkout-tab"
-                self.switch_to = SimpleNamespace(new_window=self.new_window, window=self.switch_window)
                 self.closed = []
                 self.detail_opened = False
 
@@ -859,12 +962,13 @@ class RailWatchBridgeContractTests(unittest.TestCase):
             def window_handles(self):
                 return list(self.handles)
 
-            def new_window(self, kind):
-                self.handles.append("probe-tab")
-                self.current_window_handle = "probe-tab"
-
-            def switch_window(self, handle):
-                self.current_window_handle = handle
+            def execute(self, command, params=None):
+                if command == "newWindow":
+                    self.handles.append("probe-tab")
+                    return {"value": {"handle": "probe-tab"}}
+                assert command == "switchToWindow"
+                self.current_window_handle = params["handle"]
+                return {"value": None}
 
             def close(self):
                 self.closed.append(self.current_window_handle)
@@ -943,6 +1047,7 @@ class RailWatchBridgeContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bridge = RailWatchBridge(tmp)
             bridge.driver = Mock()
+            bridge.driver.execute.return_value = {"value": {"script": 3000}}
             bridge.driver.execute_async_script.return_value = "ok"
             bridge.is_monitoring = True
             clock = [1000.0]
@@ -1351,13 +1456,11 @@ class RailWatchBridgeContractTests(unittest.TestCase):
     def test_keep_alive_warns_once_when_login_expired(self):
         from railwatch_bridge import RailWatchBridge
 
-        class FakeDriver:
-            def set_script_timeout(self, value): pass
-            def execute_async_script(self, script): return "expired"
-
         events = []
         bridge = RailWatchBridge(data_dir=temp_data_dir(self), event_callback=events.append)
-        bridge.driver = FakeDriver()
+        bridge.driver = Mock()
+        bridge.driver.execute.return_value = {"value": {"script": 3000}}
+        bridge.driver.execute_async_script.return_value = "expired"
         bridge.notification_service = Mock()
 
         bridge._send_keep_alive()
@@ -1369,6 +1472,73 @@ class RailWatchBridgeContractTests(unittest.TestCase):
             if event["event"] == "log" and event["payload"]["level"] == "WARN" and "登录" in event["payload"]["message"]
         ]
         self.assertEqual(len(warns), 1)
+
+    def test_keep_alive_scopes_timeout_without_writing_an_unchanged_baseline(self):
+        from railwatch_bridge import RailWatchBridge
+
+        bridge = RailWatchBridge(data_dir=temp_data_dir(self))
+        for previous_timeout in (0, 1001, 3000, None):
+            with self.subTest(previous_timeout=previous_timeout):
+                timeouts = {"script": previous_timeout, "pageLoad": 15000, "implicit": 100}
+
+                def execute(command, params=None):
+                    if command == "getTimeouts":
+                        return {"value": dict(timeouts)}
+                    self.assertEqual(command, "setTimeouts")
+                    timeouts.update(params)
+
+                def run_probe(_script):
+                    self.assertEqual(timeouts["script"], 3000)
+                    return "ok"
+
+                driver = bridge.driver = Mock()
+                driver.execute.side_effect = execute
+                driver.set_script_timeout.side_effect = lambda seconds: driver.execute("setTimeouts", {"script": seconds * 1000})
+                driver.execute_async_script.side_effect = run_probe
+
+                self.assertEqual(bridge._send_keep_alive(), "ok")
+                self.assertEqual(timeouts, {"script": previous_timeout, "pageLoad": 15000, "implicit": 100})
+                expected = [call("getTimeouts")]
+                if previous_timeout != 3000:
+                    expected.extend([call("setTimeouts", {"script": 3000}), call("setTimeouts", {"script": previous_timeout})])
+                self.assertEqual(driver.execute.call_args_list, expected)
+
+    def test_keep_alive_restores_after_guard_cancellation_and_preserves_it_on_restore_failure(self):
+        from railwatch_bridge import RailWatchBridge
+        from railwatch_task import MonitorTask, TaskCancelled, guard_browser
+        from selenium.webdriver.remote.command import Command
+
+        bridge = RailWatchBridge(data_dir=temp_data_dir(self))
+        for cancel_on, fail_to_restore in ((Command.SET_TIMEOUTS, False), (Command.W3C_EXECUTE_SCRIPT_ASYNC, True)):
+            with self.subTest(cancel_on=cancel_on, fail_to_restore=fail_to_restore):
+                task = MonitorTask({})
+                driver = bridge.driver = Mock()
+                dispatched = []
+
+                def execute(command, params=None):
+                    dispatched.append((command, params))
+                    if command == Command.GET_TIMEOUTS:
+                        return {"value": {"script": None}}
+                    if command == Command.SET_TIMEOUTS and params == {"script": None}:
+                        if fail_to_restore:
+                            raise RuntimeError("restore failed")
+                    elif command == cancel_on:
+                        task.cancel.set()
+                    return {"value": "ok"}
+
+                driver.execute.side_effect = execute
+                driver.set_script_timeout.side_effect = lambda seconds: driver.execute(Command.SET_TIMEOUTS, {"script": seconds * 1000})
+                driver.execute_async_script.side_effect = lambda script: driver.execute(Command.W3C_EXECUTE_SCRIPT_ASYNC, {"script": script})["value"]
+                with guard_browser(driver, task, lambda: None, call_lock=bridge._driver_call_lock):
+                    with self.assertRaises(TaskCancelled) as error:
+                        bridge._send_keep_alive()
+
+                self.assertEqual(dispatched[-1], (Command.SET_TIMEOUTS, {"script": None}))
+                if cancel_on == Command.SET_TIMEOUTS:
+                    driver.execute_async_script.assert_not_called()
+                else:
+                    driver.execute_async_script.assert_called_once()
+                    self.assertIn("无法恢复浏览器脚本超时（RuntimeError）。", error.exception.__notes__)
 
     def test_get_runtime_info_includes_live_system_facts(self):
         from railwatch_bridge import RailWatchBridge
@@ -1646,10 +1816,9 @@ class RailWatchBridgeContractTests(unittest.TestCase):
     def test_check_login_records_device_id_after_verified_login(self):
         from railwatch_bridge import RailWatchBridge
 
-        class FakeDriver:
-            def set_script_timeout(self, value): pass
-            def execute_async_script(self, script):
-                return "ok"
+        driver = Mock()
+        driver.execute.return_value = {"value": {"script": 3000}}
+        driver.execute_async_script.return_value = "ok"
 
         class FakeDeviceIdTracker:
             def __init__(self):
@@ -1661,7 +1830,7 @@ class RailWatchBridgeContractTests(unittest.TestCase):
 
         tracker = FakeDeviceIdTracker()
         bridge = RailWatchBridge(data_dir=temp_data_dir(self), event_callback=lambda event: None)
-        bridge.driver = FakeDriver()
+        bridge.driver = driver
         bridge.device_id_protector = tracker
 
         bridge.check_login()
@@ -1672,8 +1841,11 @@ class RailWatchBridgeContractTests(unittest.TestCase):
         from railwatch_bridge import RailWatchBridge
 
         class FakeDriver:
-            def set_script_timeout(self, value): pass
-            def execute_async_script(self, script): return "ok"
+            def execute(self, command):
+                return {"value": {"script": 3000}}
+
+            def execute_async_script(self, script):
+                return "ok"
 
         class FakeDeviceIdTracker:
             def __init__(self):
@@ -1774,14 +1946,18 @@ class RailWatchBridgeContractTests(unittest.TestCase):
                 progress_callback({"stage": "complete", "message": "驱动安装完成"})
                 self.assertFalse(any(event["payload"].get("status") == "success"
                                      for event in events if event["event"] == "environmentProgress"))
-                return os.path.join(target_dir, "chromedriver.exe")
+                installed = os.path.join(target_dir, "chromedriver.exe")
+                with open(installed, "wb") as handle:
+                    handle.write(b"stub")
+                return installed
 
             bridge._ensure_driver = lambda test_only=False: FakeDriver()
 
             with patch("railwatch_bridge.CD_MANAGER_AVAILABLE", True), \
                 patch("railwatch_bridge.SELENIUM_AVAILABLE", True), \
                 patch("railwatch_bridge.detect_chrome_version", lambda: "152"), \
-                patch("railwatch_bridge.detect_chromedriver_version", lambda path: "148.0.7778.178"), \
+                patch("railwatch_bridge.detect_chromedriver_version",
+                      side_effect=lambda path: "148.0.7778.178" if path == stale_path else "152.0.7977.65"), \
                 patch("railwatch_bridge.download_and_install_chromedriver", fake_install):
                 payload = bridge.check_environment()
 
@@ -1925,7 +2101,7 @@ class RailWatchBridgeContractTests(unittest.TestCase):
 
         options.add_experimental_option.side_effect = add_exp
         chrome = Mock(return_value=driver)
-        with patch.object(bridge, "_ensure_matching_chromedriver"), patch("railwatch_bridge.SELENIUM_AVAILABLE", True), patch("railwatch_bridge.webdriver", Mock(Chrome=chrome, ChromeOptions=Mock(return_value=options))):
+        with patch.object(bridge, "_ensure_matching_chromedriver", return_value=None), patch("railwatch_bridge.SELENIUM_AVAILABLE", True), patch("railwatch_bridge.webdriver", Mock(Chrome=chrome, ChromeOptions=Mock(return_value=options))):
             self.assertIs(bridge._ensure_driver(), driver)
         self.assertTrue(any(value.startswith("--user-data-dir=") for value in chrome.call_args.kwargs["options"].arguments))
         self.assertEqual(driver.command_executor.client_config.timeout, 35)
@@ -2023,7 +2199,7 @@ class StaleBrowserSessionTests(unittest.TestCase):
         webdriver_module = Mock()
         webdriver_module.Chrome.return_value = replacement
 
-        with patch.object(bridge, "_ensure_matching_chromedriver"), \
+        with patch.object(bridge, "_ensure_matching_chromedriver", return_value=None), \
                 patch("railwatch_bridge.SELENIUM_AVAILABLE", True), \
                 patch("railwatch_bridge.webdriver", webdriver_module), \
                 patch("railwatch_bridge.Service", None):
@@ -2145,7 +2321,7 @@ class StaleBrowserSessionTests(unittest.TestCase):
 
         bridge._ensure_driver = explode
 
-        with patch.object(bridge, "_ensure_matching_chromedriver"), \
+        with patch.object(bridge, "_ensure_matching_chromedriver", return_value=None), \
                 patch("railwatch_bridge.CD_MANAGER_AVAILABLE", True), \
                 patch("railwatch_bridge.SELENIUM_AVAILABLE", True):
             state = bridge.check_environment()
@@ -2161,7 +2337,7 @@ class StaleBrowserSessionTests(unittest.TestCase):
 
         bridge._ensure_driver = explode
 
-        with patch.object(bridge, "_ensure_matching_chromedriver"), \
+        with patch.object(bridge, "_ensure_matching_chromedriver", return_value=None), \
                 patch("railwatch_bridge.CD_MANAGER_AVAILABLE", True), \
                 patch("railwatch_bridge.SELENIUM_AVAILABLE", True):
             state = bridge.check_environment()

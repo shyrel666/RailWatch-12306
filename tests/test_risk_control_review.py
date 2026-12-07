@@ -103,24 +103,60 @@ class MonitorRiskReviewTests(unittest.TestCase):
                     self.assertEqual(monitor.rate_limiter.success_streak, 0)
 
 
+class BrowserLaunchReviewTests(unittest.TestCase):
+    def test_launch_shared_memory_flag_is_linux_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bridge = RailWatchBridge(directory)
+            for platform in ("win32", "darwin", "linux"):
+                with self.subTest(platform=platform), patch("railwatch_bridge.sys.platform", platform), \
+                        patch.object(bridge, "_ensure_matching_chromedriver", return_value=None), \
+                        patch.object(bridge, "_launch_chrome", return_value=Mock()) as launch:
+                    bridge._ensure_driver(test_only=True)
+                options = launch.call_args.args[0]
+                self.assertEqual("--disable-dev-shm-usage" in options.arguments, platform == "linux")
+
+
 class DeviceTrackerWiringReviewTests(unittest.TestCase):
-    def test_real_creation_path_tracks_login_and_cookie_change(self):
+    def test_real_creation_path_warns_once_until_the_login_cookie_recovers(self):
         with tempfile.TemporaryDirectory() as directory:
             events = []
             bridge = RailWatchBridge(directory, event_callback=events.append)
-            driver = Mock()
-            driver.get_cookies.return_value = [{"name": "RAIL_DEVICEID", "value": "initial-device-secret"}]
-            with patch.object(bridge, "_ensure_matching_chromedriver"), patch("railwatch_bridge.webdriver.Chrome", return_value=driver):
+            driver = Mock(current_url="https://kyfw.12306.cn/otn/resources/login.html")
+            baseline = {"name": "RAIL_DEVICEID", "value": "initial-device-secret", "domain": ".12306.cn", "path": "/"}
+            changed = {**baseline, "value": "changed-device-secret"}
+            driver.get_cookies.return_value = [baseline]
+            with patch.object(bridge, "_ensure_matching_chromedriver", return_value=None), patch("railwatch_bridge.webdriver.Chrome", return_value=driver):
                 bridge._ensure_driver()
             self.assertIsNotNone(bridge.device_id_protector)
             self.assertIs(bridge.device_id_protector.driver, driver)
+            driver.execute.return_value = {"value": {"script": 3000}}
             driver.execute_async_script.return_value = "ok"
             bridge.check_login()
             self.assertEqual(bridge.device_id_protector.saved_device_id, "initial-device-secret")
-            driver.get_cookies.return_value = [{"name": "RAIL_DEVICEID", "value": "changed-device-secret"}]
-            driver.execute_async_script.return_value = "ok"
-            bridge._send_keep_alive()
-            self.assertIn("会话设备标识发生变化", str(events))
+            def device_warnings():
+                return [
+                    event["payload"] for event in events
+                    if event["event"] == "log" and event["payload"]["level"] == "WARN"
+                    and "RAIL_DEVICEID" in event["payload"]["message"]
+                ]
+
+            driver.get_cookies.return_value = [changed]
+            self.assertEqual(bridge._send_keep_alive(), "ok")
+            self.assertEqual(bridge._send_keep_alive(), "ok")
+            driver.get_cookies.side_effect = RuntimeError("simulated Cookie read failure")
+            self.assertEqual(bridge._send_keep_alive(), "ok")
+            driver.get_cookies.side_effect = None
+            self.assertEqual(bridge._send_keep_alive(), "ok")
+            warnings = device_warnings()
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("RAIL_DEVICEID 已变化", warnings[0]["message"])
+            self.assertNotIn("已缺失", str(events))
+
+            driver.get_cookies.return_value = [baseline]
+            self.assertEqual(bridge._send_keep_alive(), "ok")
+            driver.get_cookies.return_value = [changed]
+            self.assertEqual(bridge._send_keep_alive(), "ok")
+            self.assertEqual(len(device_warnings()), 2)
             self.assertNotIn("initial-device-secret", str(events))
             self.assertNotIn("changed-device-secret", str(events))
             driver.add_cookie.assert_not_called()
@@ -139,7 +175,7 @@ class DeviceTrackerWiringReviewTests(unittest.TestCase):
             bridge = RailWatchBridge(directory)
             bridge.driver = active = Mock()
             bridge.device_id_protector = tracker = Mock()
-            with patch.object(bridge, "_ensure_matching_chromedriver"), patch("railwatch_bridge.webdriver.Chrome", return_value=Mock()):
+            with patch.object(bridge, "_ensure_matching_chromedriver", return_value=None), patch("railwatch_bridge.webdriver.Chrome", return_value=Mock()):
                 bridge._ensure_driver(test_only=True)
             self.assertIs(bridge.driver, active)
             self.assertIs(bridge.device_id_protector, tracker)

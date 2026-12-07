@@ -1,5 +1,6 @@
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 import anti_detect
 from anti_detect import (
@@ -20,39 +21,118 @@ class AntiDetectTests(unittest.TestCase):
         for marker in ("--user-agent=", "undetected", "toDataURL", "WebGLRenderingContext", "getChannelData"):
             self.assertNotIn(marker, source)
 
+    @staticmethod
+    def device_cookie(value, *, domain=".12306.cn", path="/otn"):
+        return {"name": "RAIL_DEVICEID", "value": value, "domain": domain, "path": path}
+
+    def make_device_tracker(self):
+        driver = Mock(current_url="https://kyfw.12306.cn/otn/resources/login.html")
+        driver.get_cookies.return_value = [self.device_cookie("test-baseline")]
+        logs, warnings = [], []
+        tracker = RailDeviceIdProtector(driver, log_callback=logs.append, warn_callback=warnings.append)
+        return driver, tracker, logs, warnings
+
     def test_device_id_tracker_reports_consistent_cookie(self):
-        class FakeDriver:
-            def get_cookies(self):
-                return [{"name": "RAIL_DEVICEID", "value": "abc"}]
-
-        logs = []
-        tracker = RailDeviceIdProtector(FakeDriver(), log_callback=logs.append)
-        tracker.save_device_id()
-
+        driver, tracker, logs, warnings = self.make_device_tracker()
         self.assertIs(tracker.check_consistency(), True)
-        self.assertTrue(logs[0].startswith("💾 已记录 RAIL_DEVICEID"))
+        self.assertEqual(tracker.check_status(), "unknown")
+        self.assertIs(tracker.save_device_id(), True)
+        driver.current_url = "https://kyfw.12306.cn/otn/leftTicket/init"
+        self.assertEqual(tracker.get_current_device_id(), "test-baseline")
+        self.assertIs(tracker.check_consistency(), True)
+        self.assertEqual(tracker.check_status(), "consistent")
+        self.assertEqual(logs, ["💾 已记录 RAIL_DEVICEID。"])
+        self.assertEqual(warnings, [])
 
-    def test_device_id_tracker_warns_on_cookie_change_without_restoring(self):
-        class FakeDriver:
-            def __init__(self):
-                self.cookies = [{"name": "RAIL_DEVICEID", "value": "abc"}]
-                self.add_cookie_calls = []
-
-            def get_cookies(self):
-                return self.cookies
-
-            def add_cookie(self, cookie):
-                self.add_cookie_calls.append(cookie)
-
-        driver = FakeDriver()
-        logs = []
-        tracker = RailDeviceIdProtector(driver, log_callback=logs.append)
-        tracker.save_device_id()
-        driver.cookies = [{"name": "RAIL_DEVICEID", "value": "changed"}]
-
+    def test_device_id_tracker_warns_once_per_issue_until_confirmed_recovery(self):
+        driver, tracker, logs, warnings = self.make_device_tracker()
+        self.assertIs(tracker.save_device_id(), True)
+        driver.get_cookies.return_value = [self.device_cookie("test-changed")]
+        self.assertIs(tracker.check_and_restore(), False)
+        self.assertEqual(tracker.check_status(), "changed")
+        driver.get_cookies.side_effect = RuntimeError("unavailable")
+        self.assertEqual(tracker.check_status(), "unknown")
         self.assertIs(tracker.check_consistency(), False)
-        self.assertEqual(driver.add_cookie_calls, [])
-        self.assertTrue(any("变化" in message for message in logs))
+        driver.get_cookies.side_effect = None
+        self.assertEqual(tracker.check_status(), "changed")
+        driver.get_cookies.return_value = []
+        self.assertEqual(tracker.check_status(), "missing")
+        self.assertEqual(tracker.check_status(), "missing")
+        driver.get_cookies.return_value = [self.device_cookie("test-changed-again")]
+        self.assertEqual(tracker.check_status(), "changed")
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("已变化", warnings[0])
+        self.assertIn("已缺失", warnings[1])
+        driver.get_cookies.return_value = [self.device_cookie("test-baseline")]
+        self.assertEqual(tracker.check_status(), "consistent")
+        driver.get_cookies.return_value = [self.device_cookie("test-changed")]
+        self.assertEqual(tracker.check_status(), "changed")
+        self.assertEqual(len(warnings), 3)
+        self.assertEqual(warnings[0], warnings[2])
+        self.assertEqual(logs, ["💾 已记录 RAIL_DEVICEID。"])
+        driver.add_cookie.assert_not_called()
+        driver.delete_cookie.assert_not_called()
+        driver.delete_all_cookies.assert_not_called()
+        driver.execute_cdp_cmd.assert_not_called()
+
+    def test_device_id_tracker_requires_the_recorded_cookie_scope(self):
+        driver, tracker, _, warnings = self.make_device_tracker()
+        self.assertIs(tracker.save_device_id(), True)
+        driver.get_cookies.return_value = []
+        for url in (
+            "about:blank",
+            "https://kyfw.12306.cn.example.test/otn",
+            "https://www.12306.cn/otn",
+            "http://kyfw.12306.cn/otn",
+            "https://kyfw.12306.cn:8443/otn",
+            "https://kyfw.12306.cn/otn-extra",
+            "https://kyfw.12306.cn/",
+        ):
+            with self.subTest(url=url):
+                driver.current_url = url
+                self.assertEqual(tracker.check_status(), "unknown")
+        self.assertEqual(warnings, [])
+        driver.current_url = "https://kyfw.12306.cn/otn"
+        self.assertEqual(tracker.check_status(), "missing")
+        self.assertEqual(len(warnings), 1)
+
+    def test_device_id_tracker_leaves_ambiguous_or_navigated_reads_unknown(self):
+        driver, tracker, _, warnings = self.make_device_tracker()
+        self.assertIs(tracker.save_device_id(), True)
+        for cookies in (
+            {},
+            [{"unexpected": "response"}],
+            [{"name": "RAIL_DEVICEID", "value": "missing-scope"}],
+            [self.device_cookie("other-scope", path="/")],
+            [self.device_cookie("other-domain", domain="kyfw.12306.cn")],
+            [self.device_cookie("first"), self.device_cookie("second")],
+        ):
+            driver.get_cookies.return_value = cookies
+            self.assertEqual(tracker.check_status(), "unknown")
+        self.assertEqual(warnings, [])
+
+        def navigate_during_read():
+            driver.current_url = "about:blank"
+            return []
+
+        driver.get_cookies.side_effect = navigate_during_read
+        self.assertEqual(tracker.check_status(), "unknown")
+        self.assertEqual(warnings, [])
+
+    def test_device_id_tracker_uses_existing_callback_for_warnings(self):
+        driver, _, _, _ = self.make_device_tracker()
+        logs = []
+        tracker = RailDeviceIdProtector(driver, logs.append)
+        driver.current_url = "about:blank"
+        self.assertIs(tracker.save_device_id(), False)
+        driver.get_cookies.assert_not_called()
+        self.assertEqual(logs, [])
+        driver.current_url = "https://kyfw.12306.cn/otn/"
+        self.assertIs(tracker.save_device_id(), True)
+        driver.get_cookies.return_value = []
+        self.assertIs(tracker.check_consistency(), False)
+        self.assertEqual(len(logs), 2)
+        self.assertIn("已缺失", logs[-1])
 
     def test_anti_detect_header_uses_compliance_risk_control_language(self):
         source = ANTI_DETECT_PATH.read_text(encoding="utf-8")
@@ -82,7 +162,7 @@ class AntiDetectTests(unittest.TestCase):
 
         self.assertIn("--disable-blink-features=AutomationControlled", options.arguments)
         self.assertIn("enable-automation", options.experimental["excludeSwitches"])
-        self.assertIs(options.experimental["useAutomationExtension"], False)
+        self.assertNotIn("useAutomationExtension", options.experimental)
         self.assertEqual(options.arguments, ["--disable-blink-features=AutomationControlled"])
 
     def test_automation_hygiene_script_avoids_fingerprint_spoofing(self):

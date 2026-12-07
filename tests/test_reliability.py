@@ -35,6 +35,7 @@ class ReliabilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bridge = RailWatchBridge(tmp)
             bridge.driver = Mock()
+            bridge.driver.execute.return_value = {"value": {"script": 3000}}
             bridge.driver.execute_async_script.return_value = "expired"
             bridge.notification_service = Mock()
             bridge._send_keep_alive()
@@ -171,6 +172,7 @@ class ReliabilityTests(unittest.TestCase):
             bridge = RailWatchBridge(tmp)
             bridge._task = MonitorTask({})
             bridge.driver = Mock()
+            bridge.driver.execute.return_value = {"value": {"script": 3000}}
             bridge.driver.execute_async_script.return_value = "unknown"
             bridge.notification_service = Mock()
             for _ in range(2): bridge._send_keep_alive()
@@ -186,6 +188,7 @@ class ReliabilityTests(unittest.TestCase):
             bridge = RailWatchBridge(tmp)
             bridge._task = MonitorTask({})
             bridge.driver = Mock()
+            bridge.driver.execute.return_value = {"value": {"script": 3000}}
             bridge.driver.execute_async_script.side_effect = ["ok", "expired"]
             bridge.notification_service = Mock()
             bridge._prewarm_query_page = Mock(return_value=True)

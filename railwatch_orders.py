@@ -372,20 +372,26 @@ class OrderJournal:
 
     def bind_alternatives(self, intent):
         """Commit the exact selected set before any final submission is allowed."""
-        with self._ordered_transaction() as db:
+        with self._resume_guard, self._ordered_transaction() as db:
             row = db.execute("SELECT intent,config,result,run_id FROM orders WHERE intent_id=? AND unresolved=1",
                              (intent.intent_id,)).fetchone()
             if not row:
                 raise RuntimeError("候补意图已失效")
             saved, config, result = OrderIntent.from_dict(json.loads(row[0])), json.loads(row[1]), json.loads(row[2])
+            claim = db.execute("SELECT run_id FROM order_events WHERE intent_id=? AND stage='resume_claimed'",
+                               (intent.intent_id,)).fetchone()
+            if claim and (not self._resume_owner or self._resume_owner[:2] != (claim[0], intent.intent_id)):
+                raise RuntimeError("其他任务正在恢复候补组合")
+            if saved.choices or db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND stage IN "
+                                           "('regular_submit','alternate_submit') LIMIT 1", (intent.intent_id,)).fetchone():
+                raise RuntimeError("候补组合已绑定或已开始提交")
+            allowed = ("submitting", "unknown", "verification") if claim else ("submitting",)
             # Only the choices may change, plus the windows narrowing to their dates.
             if (saved.kind != "alternate" or intent != replace(saved, choices=intent.choices).for_choice_dates()
                     or config.get("alternate_mode") != "multiple" or result.get("order_id")
-                    or result.get("status") != "submitting" or not AlternatePlan(saved, config).validate(intent.combinations)):
+                    or result.get("status") not in allowed
+                    or not intent.choices or not AlternatePlan(saved, config).validate(intent.combinations)):
                 raise ValueError("候补组合超出已保存的授权范围")
-            if db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND stage IN "
-                          "('regular_submit','alternate_submit','resume_claimed') LIMIT 1", (intent.intent_id,)).fetchone():
-                raise RuntimeError("订单已开始提交或恢复，不能更换候补组合")
             db.execute("UPDATE orders SET intent=?,updated_at=? WHERE intent_id=?",
                        (json.dumps(asdict(intent), ensure_ascii=False), time.time(), intent.intent_id))
             db.execute("INSERT INTO order_events(run_id,intent_id,stage,at,monotonic,detail) VALUES(?,?,?,?,?,?)",
@@ -726,6 +732,12 @@ class OrderJournal:
         finally:
             lease.close()
 
+    @staticmethod
+    def _unbound_kind(db, intent_id):
+        row = db.execute("SELECT json_extract(intent,'$.kind') FROM orders WHERE intent_id=? AND unresolved=1 "
+                         "AND coalesce(json_extract(result,'$.order_id'),'')=''", (intent_id,)).fetchone()
+        return row[0] if row else None
+
     def claim_resume(self, run_id, intent_id):
         with self._resume_guard:
             if self._resume_owner is not None:
@@ -736,7 +748,7 @@ class OrderJournal:
             try:
                 with self._ordered_transaction() as db:
                     db.execute("UPDATE order_events SET stage='resume_released' WHERE stage='resume_claimed'")
-                    if not db.execute("SELECT 1 FROM orders WHERE intent_id=? AND unresolved=1", (intent_id,)).fetchone():
+                    if not self._unbound_kind(db, intent_id):
                         return False
                     if self._prefill_click_pending(db, intent_id):
                         return False
@@ -805,29 +817,27 @@ class OrderJournal:
 
     def mark(self, run_id, stage, intent_id="", detail=None):
         with self._ordered_transaction() as db:
+            if stage in ("prefill_submit", "regular_submit", "alternate_submit", "regular_confirm_attempt", "alternate_confirm_attempt"):
+                kind = "alternate" if stage.startswith("alternate_") else "regular"
+                if self._unbound_kind(db, intent_id) != kind:
+                    raise RuntimeError("提交意图已失效或已绑定官网订单号，请仅核对原订单")
             if stage == "prefill_submit":
-                valid = db.execute("SELECT 1 FROM orders WHERE intent_id=? AND unresolved=1 AND json_extract(intent,'$.kind')='regular'",
-                                   (intent_id,)).fetchone()
                 started = db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND"
                                      " (stage IN ('regular_submit','alternate_submit') OR (stage='resume_claimed' AND run_id<>?)) LIMIT 1",
                                      (intent_id, run_id)).fetchone()
-                if not valid or started or self._prefill_click_pending(db, intent_id):
+                if started or self._prefill_click_pending(db, intent_id):
                     raise RuntimeError("预填点击已尝试或意图不可用，请先核对原订单")
             if stage in ("prefill_click_rejected", "prefill_official_rejected", "prefill_form_opened"):
                 if not self._prefill_click_pending(db, intent_id):
                     raise RuntimeError("没有待结算的预填购票点击")
             if stage == "alternate_confirm_attempt":
-                valid = db.execute("SELECT 1 FROM orders WHERE intent_id=? AND unresolved=1 AND json_extract(intent,'$.kind')='alternate'",
-                                   (intent_id,)).fetchone()
                 submitted = db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND stage='alternate_submit'", (intent_id,)).fetchone()
-                if not valid or not submitted or self._confirmation_pending(db, intent_id):
+                if not submitted or self._confirmation_pending(db, intent_id):
                     raise RuntimeError("候补确认已尝试或意图无效，请仅核对原订单")
             if stage == "alternate_confirm_rejected":
                 if not self._confirmation_pending(db, intent_id):
                     raise RuntimeError("没有可撤回的候补确认尝试")
             if stage in ("regular_submit", "alternate_submit"):
-                if not db.execute("SELECT 1 FROM orders WHERE intent_id=? AND unresolved=1", (intent_id,)).fetchone():
-                    raise RuntimeError("提交意图已失效")
                 if db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND (stage IN ('regular_submit','alternate_submit') OR (stage='resume_claimed' AND run_id<>?)) LIMIT 1", (intent_id, run_id)).fetchone():
                     raise RuntimeError("提交已开始或由其他恢复任务持有，请核对原订单")
             sequence = self._insert_event(db, run_id, intent_id, stage, detail)

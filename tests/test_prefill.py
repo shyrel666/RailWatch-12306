@@ -623,14 +623,42 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
         self.assertEqual(outcome.last_result.status, "unknown")
         self.assertIsNotNone(self.journal.pending())
 
-    def test_cancelled_relocation_after_rejection_releases_intent(self):
+    def test_prefill_reconcile_error_leaves_dismissible_result(self):
+        adapter = self.make_adapter()
+        adapter._wait_buy_button = Mock(return_value=Mock())
+        adapter._resolve_after_buy_click = Mock(return_value=OrderResult("unknown", "官方提示余票不足"))
+        with patch.object(OrderPage, "reconcile", side_effect=RuntimeError("核对失败")):
+            outcome = adapter.execute_armed(self.plan, self.journal, "reconcile", BASE_CONFIG)
+        self.assertEqual(outcome.action, "handled")
+        self.assertEqual(self.journal.pending()["result"]["status"], "unknown")
+        self.journal.dismiss(outcome.last_intent.intent_id)
+
+    def test_prefill_deadline_after_unlock_blocks_intent_and_click(self):
+        adapter = self.make_adapter()
+        button = Mock()
+        adapter.now = Mock(return_value=SALE_1600 - 1)
+        def unlock(*args):
+            adapter.now.return_value = SALE_1600
+            return button
+        adapter._wait_buy_button = Mock(side_effect=unlock)
+        adapter._resolve_after_buy_click = Mock(return_value=OrderResult("unknown"))
+        cfg = {**BASE_CONFIG, "auto_stop_at": "2026-11-07T16:00:00+08:00"}
+        outcome = adapter.execute_armed(self.plan, self.journal, "expired", cfg)
+        self.assertEqual(outcome.action, "handled")
+        adapter._wait_buy_button.assert_called_once()
+        button.click.assert_not_called()
+        self.assertIsNone(self.journal.pending())
+
+    def test_cancelled_relocation_records_unknown_before_propagating(self):
         adapter = self.make_adapter()
         button = Mock()
         button.click.side_effect = StaleElementReferenceException()
         adapter._wait_buy_button = Mock(side_effect=[button, TaskCancelled()])
-        outcome = adapter.execute_armed(self.plan, self.journal, "cancelled-click", BASE_CONFIG)
-        self.assertEqual(outcome.action, "fallback_to_query")
-        self.assertEqual(outcome.last_result.status, "not_submitted")
+        with self.assertRaises(TaskCancelled):
+            adapter.execute_armed(self.plan, self.journal, "cancelled-click", BASE_CONFIG)
+        pending = self.journal.pending()
+        self.assertEqual(pending["result"]["status"], "unknown")
+        self.journal.dismiss(pending["intent"]["intent_id"])
         self.assertIsNone(self.journal.pending())
         button.click.assert_called_once()
 
@@ -968,6 +996,18 @@ class PrefillTransitionRegressionTests(unittest.TestCase):
         page.button.assert_not_called()
         self.assertFalse(self.journal.claim_resume("resume", self.intent.intent_id))
 
+    def test_expired_prefill_confirmation_keeps_only_readback(self):
+        adapter, page = self.page({"confirmation": True})
+        page.submission_allowed = lambda: False
+        adapter._confirmation_matches = Mock(return_value=True)
+        preference = Mock()
+        result = adapter._resolve_after_buy_click(self.intent, page, seat_preference="靠窗优先",
+                                                  preference_handler=preference)
+        self.assertEqual(result.status, "unknown")
+        preference.assert_not_called()
+        page.button.return_value.click.assert_not_called()
+        self.assertTrue(self.journal.submission_started(self.intent.intent_id))
+
     def test_human_states_precede_confirmation_and_form_and_keep_resume_locked(self):
         human_states = [
             {"verification": True},
@@ -1276,6 +1316,7 @@ class BridgePrefillSafetyRegressionTests(unittest.TestCase):
         task.config = {**BASE_CONFIG, "timer_enabled": False}
         task.target_timestamp = None
         bridge._send_keep_alive = RailWatchBridge._send_keep_alive.__get__(bridge)
+        bridge.driver.execute.return_value = {"value": {"script": 3000}}
         bridge.driver.execute_async_script.return_value = "unknown"
         bridge._task_wait = Mock()
         bridge._existing_trip_blocks = Mock()

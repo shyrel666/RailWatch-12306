@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import threading
 import time
 import uuid
 from datetime import date, datetime, timedelta
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from copy import deepcopy
 from functools import wraps
 from railwatch_task import (
@@ -22,11 +23,15 @@ from railwatch_task import (
     MonitorTask,
     TaskCancelled,
     browser_tab_lifecycle,
+    browser_tab_restore_failed,
     guard_browser,
     is_session_lost,
+    scoped_script_timeout,
 )
 from railwatch_query import FillResult, fill_result, LOGIN_CHECK_JS, QueryExecutor, query_snapshot, query_conditions
 from typing import Callable, Dict, List, Optional
+from http.client import HTTPException
+from urllib.request import ProxyHandler, build_opener
 
 from railwatch_config_contract import (
     AUTOMATION_ROUTE,
@@ -70,7 +75,7 @@ from railwatch_train_schedules import TrainSchedules
 from railwatch_sale_reminders import SaleReminders
 from railwatch_policies import IDLE_POLICIES, QUERY_STRATEGIES
 from railwatch_seats import public_seat_capabilities, validate_automation_seats
-from railwatch_dates import expand_travel_dates, eligible_travel_dates, beijing_now, PRESALE_WINDOW_DAYS
+from railwatch_dates import expand_travel_dates, eligible_travel_dates, beijing_now, PRESALE_WINDOW_DAYS, current_confirmed_dates
 from railwatch_state import APP_DISPLAY_NAME, APP_PAGES, APP_SLUG, AppPhase, RailWatchState, TicketHit
 from railwatch_system import (
     get_app_version,
@@ -116,6 +121,7 @@ SELENIUM_IMPORT_ERROR = None
 try:
     from selenium import webdriver
     from selenium.webdriver.chrome.service import Service
+    from selenium.webdriver.common.selenium_manager import SeleniumManager
     # selenium >= 4.44 lazy-loads browser submodules via module __getattr__, so a
     # frozen/partial install only fails when ChromeOptions is first touched.
     # Resolve it here to surface the real error at startup instead of mid-task.
@@ -124,8 +130,34 @@ try:
 except ImportError as exc:
     webdriver = None
     Service = None
+    SeleniumManager = None
     SELENIUM_AVAILABLE = False
     SELENIUM_IMPORT_ERROR = exc
+
+
+if Service is not None:
+    class _LoopbackChromeService(Service):
+        def __init__(self, executable_path=None, *, use_environment=True):
+            self._use_environment = use_environment
+            super().__init__(executable_path=executable_path)
+
+        def env_path(self):
+            return super().env_path() if self._use_environment else None
+
+        def send_remote_shutdown_command(self) -> None:
+            # Selenium's shutdown uses a separate urllib connection.
+            opener = build_opener(ProxyHandler({}))
+            try:
+                with opener.open(f"{self.service_url}/shutdown", timeout=5):
+                    pass
+            except (OSError, HTTPException):
+                return
+
+            for _ in range(30):
+                if not self.is_connectable():
+                    break
+                time.sleep(1)
+
 
 try:
     from anti_detect import RailDeviceIdProtector
@@ -219,7 +251,7 @@ def driver_session_alive(driver) -> bool:
 def get_resource_path(relative_path: str) -> str:
     if hasattr(sys, "_MEIPASS"):
         return os.path.join(sys._MEIPASS, relative_path)
-    return os.path.join(os.path.abspath("."), relative_path)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), relative_path)
 
 
 def get_data_path(filename: str = "") -> str:
@@ -237,6 +269,19 @@ DATA_DIR = get_data_path()
 PACKAGED_CHROMEDRIVER_PATH = get_resource_path(CHROMEDRIVER_NAME)
 DEFAULT_CHROMEDRIVER_PATH = get_data_path(CHROMEDRIVER_NAME)
 CHROMEDRIVER_PATH = DEFAULT_CHROMEDRIVER_PATH if os.path.exists(DEFAULT_CHROMEDRIVER_PATH) else PACKAGED_CHROMEDRIVER_PATH
+
+
+@dataclass(frozen=True)
+class _ChromeDriverPreparation:
+    chrome_major: str
+    compatible: tuple[str, str] | None
+    rejected: tuple[tuple[str, str | None], ...] = ()
+
+
+def _driver_failure_detail(error) -> str:
+    text = " ".join(str(error).split())
+    text = re.sub(r"""\b[a-z][a-z0-9+.-]*://[^\s'"<>]+""", "[地址省略]", text, flags=re.IGNORECASE)
+    return text[:600] or type(error).__name__
 
 
 def default_config(today: Optional[date] = None, now: Optional[datetime] = None) -> dict:
@@ -341,7 +386,7 @@ class RailWatchBridge:
         self._station_resolver_lock = threading.Lock()
         self.config_manager = ConfigManager(self.data_dir) if CORE_AVAILABLE and ConfigManager else None
         self.chromedriver_path = CHROMEDRIVER_PATH
-        self._chromedriver_repair_failed = False
+        self._chromedriver_repair_error: tuple[str, str] | None = None
         self._runtime_cache_lock = threading.Lock()
         self._chrome_version_cache: Optional[tuple[float, str]] = None
         self._connectivity_cache: Optional[tuple[float, dict]] = None
@@ -497,7 +542,9 @@ class RailWatchBridge:
                         if status in ("pending_payment", "alternate_pending_payment", "unknown", "verification") else "notice")
             elif status in ("stopped", "human_action") and self.state.order:
                 phase = AppPhase.ORDER
-            self.state = replace(self.state, task=task.payload(), current_config=deepcopy(task.config),
+            current_config = deepcopy(task.config)
+            current_config.pop("_confirmed_dates", None)
+            self.state = replace(self.state, task=task.payload(), current_config=current_config,
                                  phase=phase, monitoring=task.active, risk_level=risk,
                                  status_message=message or STAGES.get(status) or {"preparing":"准备监控", "waiting":"等待定时启动", "querying":"查询中", "backoff":"等待下一次查询", "stopping":"正在停止监控...", "stopped":"监控已停止"}.get(status, self.state.status_message))
             self.emit_state()
@@ -524,6 +571,8 @@ class RailWatchBridge:
     def _valid_dates(self, config, timestamp=None, announce=False):
         dates, skipped = eligible_travel_dates(config["date"], config.get("date_range", "单日"),
                                               beijing_now(timestamp).date(), config.get("custom_dates"))
+        if "_confirmed_dates" in config:
+            dates = [day for day in dates if day in config["_confirmed_dates"]]
         if announce:
             for item in skipped:
                 self.log(f"跳过 {item['date']}：{item['reason']}", "WARN")
@@ -1030,53 +1079,113 @@ class RailWatchBridge:
 
         return report
 
-    def _ensure_matching_chromedriver(self, force: bool = False,
-                                      progress_callback: Optional[Callable[[dict], None]] = None) -> None:
-        """Chrome 会自动升级，本地 ChromeDriver 可能落后于已安装 Chrome；发现大版本不匹配时自动补齐。
-
-        force=True 供「检查环境」显式触发，即使上一次自动修复失败也重试；
-        普通启动路径不强制重试，避免离线时反复等待下载超时。
-        """
-        if not CD_MANAGER_AVAILABLE or not detect_chrome_version or not download_and_install_chromedriver:
-            return
-        if self._chromedriver_repair_failed and not force:
-            return
+    def _ensure_matching_chromedriver(
+        self, force: bool = False, progress_callback: Optional[Callable[[dict], None]] = None,
+    ) -> _ChromeDriverPreparation | None:
+        """Check local candidates and let RailWatch repair a missing or mismatched driver."""
+        if not (CD_MANAGER_AVAILABLE and detect_chrome_version and detect_chromedriver_version
+                and download_and_install_chromedriver):
+            return None
         chrome_major = detect_chrome_version()
         if not chrome_major:
-            return
+            return None
 
-        driver_version = None
-        if detect_chromedriver_version and os.path.exists(self.chromedriver_path):
-            driver_version = detect_chromedriver_version(self.chromedriver_path)
-        driver_major = driver_version.split(".")[0] if driver_version else None
-        if driver_major == chrome_major:
-            self._chromedriver_repair_failed = False
-            return
+        paths = dict.fromkeys(os.path.abspath(path) for path in (
+            os.environ.get("SE_CHROMEDRIVER"), self.chromedriver_path,
+        ) if path)
+        rejected = {}
+        for path in paths:
+            version = detect_chromedriver_version(path) if os.path.isfile(path) else None
+            if version and version.split(".", 1)[0] == chrome_major:
+                self._chromedriver_repair_error = None
+                return _ChromeDriverPreparation(chrome_major, (path, version))
+            rejected[path] = version
 
-        if driver_major:
-            self.log(
-                f"ChromeDriver ({driver_version}) 与已安装 Chrome ({chrome_major}) 大版本不匹配，正在自动下载匹配版本...",
-                "WARN",
-            )
-        else:
-            self.log(f"未找到可用的 ChromeDriver，正在自动下载 Chrome {chrome_major} 对应版本...", "WARN")
+        last_error = self._chromedriver_repair_error
+        if last_error and last_error[0] == chrome_major and not force:
+            return _ChromeDriverPreparation(chrome_major, None, tuple(rejected.items()))
+
+        self.log(f"正在自动下载 Chrome {chrome_major} 对应的 ChromeDriver…")
         try:
-            progress_options = {"progress_callback": progress_callback} if progress_callback else {}
+            progress_options = {"progress_callback": progress_callback} if progress_callback is not None else {}
             dest_path = download_and_install_chromedriver(
                 target_dir=self.data_dir,
                 major_version=chrome_major,
-                log_callback=self.log,
+                log_callback=lambda message: self.log(_driver_failure_detail(message)),
                 **progress_options,
             )
+            path = os.path.abspath(dest_path)
+            version = detect_chromedriver_version(path) if os.path.isfile(path) else None
+            if not version or version.split(".", 1)[0] != chrome_major:
+                rejected[path] = version
+                raise RuntimeError("下载后的驱动版本无法确认匹配")
         except Exception as exc:
-            self._chromedriver_repair_failed = True
-            self.log(f"自动下载 ChromeDriver 失败，将继续使用现有配置: {exc}", "WARN")
-            return
-        self.chromedriver_path = dest_path
-        self._chromedriver_repair_failed = False
-        self._invalidate_runtime_caches(chrome=True)
-        self.emit("labels", {"chromedriver_path": dest_path, "chrome_version": f"Chrome {chrome_major}"})
+            detail = _driver_failure_detail(exc)
+            self._chromedriver_repair_error = (chrome_major, detail)
+            self.log(f"ChromeDriver 自动修复失败：{detail}。启动时将检查可用的本地驱动。", "WARN")
+            return _ChromeDriverPreparation(chrome_major, None, tuple(rejected.items()))
+
+        self._record_driver_path(path, chrome_major)
         self.log("ChromeDriver 已自动更新到匹配版本。", "SUCCESS")
+        return _ChromeDriverPreparation(chrome_major, (path, version))
+
+    def _record_driver_path(self, path: str, chrome_major: str) -> None:
+        self.chromedriver_path = path
+        self._chromedriver_repair_error = None
+        self._invalidate_runtime_caches(chrome=True)
+        self.emit("labels", {"chromedriver_path": path, "chrome_version": f"Chrome {chrome_major}"})
+
+    def _driver_startup_error(self, chrome_major, reason, candidates):
+        lines = [f"Chrome 主版本 {chrome_major}。{reason}"]
+        for path, version in candidates:
+            lines.append(f"ChromeDriver {version or '版本未知'}：{path}")
+        if self._chromedriver_repair_error and self._chromedriver_repair_error[0] == chrome_major:
+            lines.append(f"自动修复失败：{self._chromedriver_repair_error[1]}")
+        return RuntimeError("\n".join(lines))
+
+    def _resolve_startup_driver(self, prepared: _ChromeDriverPreparation) -> tuple[str, str]:
+        if prepared.compatible is not None:
+            return prepared.compatible
+
+        rejected = dict(prepared.rejected)
+
+        def compatible_file(path):
+            if not path:
+                return None
+            path = os.path.abspath(path)
+            if path in rejected:
+                return None
+            version = detect_chromedriver_version(path) if os.path.isfile(path) else None
+            if version and version.split(".", 1)[0] == prepared.chrome_major:
+                return path, version
+            rejected[path] = version
+            return None
+
+        path_driver = compatible_file(shutil.which(CHROMEDRIVER_NAME))
+        if path_driver is not None:
+            return path_driver
+
+        try:
+            # The application has already attempted a download. Only look for a
+            # cached driver here, without letting an old PATH entry shadow it.
+            resolved = SeleniumManager().binary_paths([
+                "--browser", "chrome", "--offline", "--skip-driver-in-path",
+                "--avoid-browser-download", "--avoid-stats",
+            ])
+        except Exception as exc:
+            raise self._driver_startup_error(
+                prepared.chrome_major, f"Selenium 缓存查找失败（{type(exc).__name__}）。", rejected.items(),
+            ) from exc
+        cached_path = resolved.get("driver_path") if isinstance(resolved, dict) else None
+        cached_driver = compatible_file(cached_path if isinstance(cached_path, str) else None)
+        if cached_driver is not None:
+            return cached_driver
+
+        raise self._driver_startup_error(
+            prepared.chrome_major,
+            "没有找到匹配的本地 ChromeDriver。请在系统设置重试环境检查，或将匹配版驱动放入应用数据目录。",
+            rejected.items(),
+        )
 
     @idle_browser_command
     def check_environment(self) -> dict:
@@ -1110,7 +1219,7 @@ class RailWatchBridge:
                 self.log(f"未检测到 Chrome 浏览器。请先安装 Chrome: {CHROME_DOWNLOAD_URL}", "WARN")
 
             if os.path.exists(self.chromedriver_path):
-                self.log(f"ChromeDriver 已找到: {self.chromedriver_path}", "SUCCESS")
+                self.log(f"ChromeDriver 已找到: {self.chromedriver_path}")
             else:
                 self.log("未找到 ChromeDriver。", "WARN")
                 if chrome_ver and CD_MANAGER_AVAILABLE:
@@ -1136,7 +1245,7 @@ class RailWatchBridge:
         except Exception as exc:
             error_msg = str(exc)
             lowered = error_msg.lower()
-            if "version" in lowered or "session not created" in lowered:
+            if "only supports chrome version" in lowered:
                 if CD_MANAGER_AVAILABLE:
                     error_msg += "\n\n可能是 ChromeDriver 版本与 Chrome 不匹配，点击「下载 ChromeDriver」自动获取正确版本。"
                 else:
@@ -1169,9 +1278,7 @@ class RailWatchBridge:
                 log_callback=self.log,
                 progress_callback=report,
             )
-            self.chromedriver_path = dest_path
-            self._invalidate_runtime_caches(chrome=True)
-            self.emit("labels", {"chromedriver_path": dest_path, "chrome_version": f"Chrome {chrome_ver}"})
+            self._record_driver_path(dest_path, chrome_ver)
             self.log("ChromeDriver 下载完成，可以运行环境检查。", "SUCCESS")
             report({"stage": "complete", "status": "success", "message": "ChromeDriver 下载完成，可以运行环境检查。"})
             return {"chromedriver_path": dest_path, "chrome_version": f"Chrome {chrome_ver}"}
@@ -1185,8 +1292,8 @@ class RailWatchBridge:
             raise RuntimeError("监控运行中，请先停止监控后再打开登录页。")
         try:
             with self._driver_lock:
+                driver = self._ensure_driver()
                 try:
-                    driver = self._ensure_driver()
                     driver.get(LOGIN_URL)
                 except Exception as exc:
                     if not is_session_lost(exc) and (self.driver is None or driver_session_alive(self.driver)):
@@ -1208,16 +1315,15 @@ class RailWatchBridge:
         try:
             self.device_id_protector.save_device_id()
         except Exception as exc:
-            self.log(f"RAIL_DEVICEID 记录失败: {exc}", "WARN")
+            self.log(f"RAIL_DEVICEID 记录失败（{type(exc).__name__}）。", "WARN")
 
     def _check_device_id_consistency(self) -> None:
         if self.device_id_protector is None:
             return
         try:
-            if not self.device_id_protector.check_consistency():
-                self.log("会话设备标识发生变化，请关注官方页面提示。", "WARN")
+            self.device_id_protector.check_consistency()
         except Exception as exc:
-            self.log(f"RAIL_DEVICEID 检查失败: {exc}", "WARN")
+            self.log(f"RAIL_DEVICEID 检查失败（{type(exc).__name__}）。", "WARN")
 
     @idle_browser_command
     def check_login(self) -> dict:
@@ -1246,8 +1352,12 @@ class RailWatchBridge:
         if not self.driver:
             return "expired"
         if cancel is None:
-            self.driver.set_script_timeout(5)
-            result = self.driver.execute_async_script(LOGIN_CHECK_JS)
+            with self._driver_call_lock:
+                driver = self.driver
+                if driver is None:
+                    return "expired"
+                with scoped_script_timeout(driver, 5):
+                    result = driver.execute_async_script(LOGIN_CHECK_JS)
         else:
             from urllib.parse import urlparse
             if "login" in urlparse(self.driver.current_url).path:
@@ -1402,6 +1512,7 @@ class RailWatchBridge:
                                                     fetched_at=getattr(analyzer, "last_query", {}).get("fetched_at")))
                     if date_rows:
                         rows.extend([{**row, "date": travel_date} for row in date_rows])
+                        self.train_schedules.observe_query(date_rows, travel_date, date_config)
                         renumber.extend(self._renumber_suggestions(targets, date_rows, travel_date))
                 self.query_results = rows
                 self.emit("results", {"rows": rows, "queries": queries, "snapshots": snapshots, "request_id": request_id,
@@ -1421,7 +1532,6 @@ class RailWatchBridge:
 
         One manual result is enough here: a suggestion changes nothing until the user confirms it.
         """
-        self.train_schedules.observe(rows, travel_date)
         listed = {row.get("train") for row in rows}
         suggestions = []
         for train in targets:
@@ -1440,6 +1550,7 @@ class RailWatchBridge:
     def start_monitor(self, raw_config: dict, confirmed: bool = False, expected_dates: Optional[list] = None) -> dict:
         requested_at = time.time()
         config = validate_config(raw_config)
+        config.pop("_confirmed_dates", None)  # A previous task's snapshot cannot constrain a new confirmation.
         if self.order_journal.pending():
             raise RuntimeError("存在待支付或待核对订单，请点击继续处理，不能重复启动提交。")
         from railwatch_config_contract import automation_config_issue
@@ -1458,6 +1569,7 @@ class RailWatchBridge:
             actual_dates = self._valid_dates(config, max(requested_at, target or requested_at), announce=True)
             if expected_dates is not None and (not isinstance(expected_dates, list) or actual_dates != expected_dates):
                 raise ValueError("执行日期已变化，请重新核对启动摘要。")
+            config["_confirmed_dates"] = tuple(actual_dates)
             task = MonitorTask(config, target, started_at=requested_at)
             from railwatch_rehearsal import public_trip
             self.order_journal.mark(task.run_id, "target_sale", detail={"target_at": target, "trip": public_trip(config)})
@@ -1543,21 +1655,48 @@ class RailWatchBridge:
                                      lambda stage, detail=None: self.order_journal.mark(task.run_id, stage, intent.intent_id, detail), log=self.log,
                                      trip_route=(task.config.get("from_station_cn", ""), task.config.get("to_station_cn", "")))
                     known_id = pending["result"].get("order_id", "")
+                    config = pending["config"]
+                    auto_stop_ts = resolve_optional_beijing_timestamp(config.get("auto_stop_at"), "自动停止时间")
+
+                    def submission_allowed():
+                        now = time.time()
+                        if known_id or (auto_stop_ts is not None and now >= auto_stop_ts):
+                            return False
+                        dates = current_confirmed_dates(config, now)
+                        return dates is None or (intent.date in dates and all(c.date in dates for c in intent.choices))
+
+                    page.submission_allowed = submission_allowed
                     page.verified_alternate_signature = pending["result"].get("review", {}).get("form_signature", "")
                     result = page.result(intent, submitted=True, known_id=known_id)
                     snap = page.snapshot()
-                    if (intent.kind == "alternate" and not known_id and result.status in ("unknown", "verification")
+                    may_resume = result.status in ("unknown", "verification") and submission_allowed()
+                    if (may_resume and intent.kind == "alternate"
                             and self.order_journal.submission_started(intent.intent_id)
                             and not self.order_journal.alternate_confirmation_started(intent.intent_id)
                             and page.alternate_confirmation(intent, snap) is not None):
                         result = page.wait_result(intent, submitted=True, confirm_alternate=True)
-                    elif (result.status in ("unknown", "verification") and (snap.get("formReady") or intent.kind == "alternate" and (snap.get("alternateCart") or snap.get("quietCar")))
+                    elif (may_resume and (snap.get("formReady") or intent.kind == "alternate" and (snap.get("alternateCart") or snap.get("quietCar")))
                           and self.order_journal.claim_resume(task.run_id, intent.intent_id)):
                         try:
-                            if intent.kind == "alternate" and len(intent.combinations) > 1:
-                                from railwatch_alternate_editor import AlternateEditor
-                                page.alternate_editor = AlternateEditor(page, task.config)
-                            result = page.alternate(None, intent) if intent.kind == "alternate" else page.regular(None, intent, seat_preference=task.config.get("seat_prefer", "无偏好"))
+                            if intent.kind == "alternate" and config.get("alternate_mode") == "multiple" and not intent.choices:
+                                def bind_intent(updated):
+                                    nonlocal intent
+                                    self.order_journal.bind_alternatives(updated)
+                                    intent = updated
+
+                                page.bind_intent = bind_intent
+                                result = page.alternate(None, intent, plan_config=config)
+                            elif intent.kind == "alternate":
+                                if len(intent.combinations) > 1:
+                                    from railwatch_alternate_editor import AlternateEditor
+                                    page.alternate_editor = AlternateEditor(page, config)
+                                result = page.alternate(None, intent)
+                            else:
+                                result = page.regular(None, intent, seat_preference=config.get("seat_prefer", "无偏好"))
+                        except (TaskCancelled, Exception):
+                            result = self.order_journal.record(intent, OrderResult("unknown", "恢复操作中断，请核对官方订单"))
+                            self._handle_order(intent, result)
+                            raise
                         finally:
                             self.order_journal.release_resume(task.run_id, intent.intent_id)
                     elif result.status in ("unknown", "verification"):
@@ -1702,6 +1841,9 @@ class RailWatchBridge:
                     self.order_journal.note_check(intent.intent_id, "error")
                     if is_session_lost(exc):
                         raise
+                    if browser_tab_restore_failed(exc):
+                        self._handle_human_action({"message": "未能恢复原订单标签页，请在官方页面核对后继续处理。"})
+                        break
                     result = None
                 if result is not None and previous.status == "active" and result.status == "pending_payment":
                     result = OrderResult("unknown", "页面状态早于已确认的候补生效状态，稍后重新核对")
@@ -1934,7 +2076,7 @@ class RailWatchBridge:
         with self._station_resolver_lock:
             self._station_resolver = None
         self.device_id_protector = None
-        self._chromedriver_repair_failed = False
+        self._chromedriver_repair_error = None
         self._invalidate_runtime_caches(chrome=True, connectivity=True)
         self.chromedriver_path = PACKAGED_CHROMEDRIVER_PATH if os.path.exists(PACKAGED_CHROMEDRIVER_PATH) else str(target / CHROMEDRIVER_NAME)
         self._keep_alive_last_state = None
@@ -2356,7 +2498,7 @@ class RailWatchBridge:
                         # every query revalidates against the current clock.
                         timestamp = max(time.time(), task.target_timestamp or 0)
                         return self._valid_dates(task.config, timestamp, announce=announce)
-                    task_dates(announce=True)
+                    initial_dates = task_dates(announce=True)
                     monitor = TicketMonitor(
                         driver, config, log_callback=self.log, stop_check=task.cancel.is_set,
                         notify_callback=self._handle_notify, progress_callback=self._handle_progress,
@@ -2384,6 +2526,8 @@ class RailWatchBridge:
                     armed_prefill = None
                     prefill_adapter = None
                     prefill_skip = prefill_eligible_reason(config, task.target_timestamp, now=time.time())
+                    if prefill_skip is None and config.get("date") not in initial_dates:
+                        prefill_skip = "预填日期不在本次确认的有效日期内"
                     if (prefill_skip is None and maintenance_sleep and (
                             maintenance_resume_timestamp(time.time())
                             or maintenance_resume_timestamp(task.target_timestamp)
@@ -2542,8 +2686,8 @@ class RailWatchBridge:
         """Stop a task that would buy a trip its passengers already hold in the official account.
 
         Once, before the first query and before any pre-fill preparation. An
-        unreadable order page only warns: the check must never keep a task from
-        its sale, and the official side still refuses most conflicting purchases.
+        unreadable order page only warns. Losing the original browser tab
+        stops the task so it cannot continue from an unintended page.
         """
         from railwatch_policies import ORDER_POLICIES
         if not ORDER_POLICIES["trip_check_enabled"] or not (config.get("auto_submit") or config.get("auto_alternate")):
@@ -2571,6 +2715,11 @@ class RailWatchBridge:
         except Exception as exc:
             if is_session_lost(exc):
                 raise
+            if browser_tab_restore_failed(exc):
+                timing["reason"] = "tab_restore_failed"
+                record("unreadable", **timing)
+                self._handle_human_action({"message": "未能恢复原浏览器标签页，请检查受控浏览器后重新启动任务。"})
+                return True
             # Exception text can carry account data; the type is enough to diagnose.
             timing["reason"] = type(exc).__name__
             orders = None
@@ -2582,7 +2731,7 @@ class RailWatchBridge:
         if task.cancel.is_set():
             return True
         trains = parse_codes(config.get("train_code", ""), upper=True)
-        found = trip_conflicts(orders, config, dates, self.train_schedules.routes(trains)) if orders else []
+        found = trip_conflicts(orders, config, dates, self.train_schedules.query_routes(trains)) if orders else []
         if not found and (orders is None or timing.get("reason")):
             reason = {"unfinished_unreadable": "未完成订单列表尚未核实", "budget": "超出检查时限", "not_official_page": "当前不是官方订单页，可能需要重新登录",
                       "tab_control_missing": "未找到未出行订单标签", "tab_not_active": "未出行订单标签未能切换",
@@ -2697,8 +2846,8 @@ class RailWatchBridge:
             if not driver:
                 return "unknown"
             try:
-                driver.set_script_timeout(LOGIN_PROBE_TIMEOUT_SECONDS)
-                result = driver.execute_async_script(LOGIN_CHECK_JS)
+                with scoped_script_timeout(driver, LOGIN_PROBE_TIMEOUT_SECONDS):
+                    result = driver.execute_async_script(LOGIN_CHECK_JS)
             except Exception as exc:
                 result, failure = "unknown", type(exc).__name__
         if result not in ("ok", "expired"):
@@ -2922,8 +3071,17 @@ $targets.Count
         return ("devtoolsactiveport" in lowered
                 or ("session not created" in lowered and "crashed" in lowered))
 
-    def _launch_chrome(self, options):
-        service = Service(executable_path=self.chromedriver_path) if Service and os.path.exists(self.chromedriver_path) else None
+    def _launch_chrome(self, options, *, executable_path=None):
+        # Selenium 4.44's local Chrome constructor reads this transport flag
+        # before opening the session. Browser proxy capabilities are independent.
+        options._ignore_local_proxy = True
+        service = None
+        if Service is not None:
+            path = executable_path
+            if path is None and os.path.isfile(self.chromedriver_path):
+                path = self.chromedriver_path
+            # Keep the validated path pinned through Selenium's last lookup.
+            service = _LoopbackChromeService(executable_path=path, use_environment=executable_path is None)
         try:
             return webdriver.Chrome(options=options, service=service) if service else webdriver.Chrome(options=options)
         except Exception:
@@ -2946,7 +3104,9 @@ $targets.Count
         if not SELENIUM_AVAILABLE or webdriver is None:
             raise RuntimeError("Selenium 未安装。")
 
-        self._ensure_matching_chromedriver()
+        prepared = self._ensure_matching_chromedriver()
+        selected = self._resolve_startup_driver(prepared) if prepared is not None else None
+        launch_options = {"executable_path": selected[0]} if selected else {}
 
         profile_dir = os.path.join(self.data_dir, "chrome_profile_12306")
         os.makedirs(profile_dir, exist_ok=True)
@@ -2955,7 +3115,8 @@ $targets.Count
         options.add_argument("--profile-directory=Default")
         options.add_argument("--start-maximized")
         options.add_argument("--disable-gpu")
-        options.add_argument("--disable-dev-shm-usage")
+        if sys.platform == "linux":
+            options.add_argument("--disable-dev-shm-usage")
         # Same ordinary profile; no UA/screen/WebGL/canvas spoofing.
         options.add_experimental_option("prefs", {
             "credentials_enable_service": False,
@@ -2967,15 +3128,26 @@ $targets.Count
         except Exception as harden_exc:
             self.log(f"启动硬化未应用（继续使用默认 Chrome 选项）: {harden_exc}", "WARN")
         try:
-            driver = self._launch_chrome(options)
+            try:
+                driver = self._launch_chrome(options, **launch_options)
+            except Exception as exc:
+                if not self._is_profile_locked_start(exc):
+                    raise
+                # One recoverable cause: a previous hard exit left Chrome holding the profile.
+                self.log("检测到残留的受控 Chrome 仍占用浏览器配置，已自动清理并重试。", "WARN")
+                self._terminate_profile_chrome()
+                time.sleep(0.5)
+                driver = self._launch_chrome(options, **launch_options)
         except Exception as exc:
-            if not self._is_profile_locked_start(exc):
-                raise
-            # One recoverable cause: a previous hard exit left Chrome holding the profile.
-            self.log("检测到残留的受控 Chrome 仍占用浏览器配置，已自动清理并重试。", "WARN")
-            self._terminate_profile_chrome()
-            time.sleep(0.5)
-            driver = self._launch_chrome(options)
+            if selected is not None:
+                raise self._driver_startup_error(
+                    prepared.chrome_major, f"使用本地驱动启动失败：{_driver_failure_detail(exc)}。",
+                    (*prepared.rejected, selected),
+                ) from exc
+            raise
+
+        if selected is not None and selected[0] != self.chromedriver_path:
+            self._record_driver_path(selected[0], prepared.chrome_major)
         try:
             from anti_detect import inject_automation_hygiene
             if inject_automation_hygiene(driver):
@@ -2989,7 +3161,10 @@ $targets.Count
         if not test_only:
             with self._driver_call_lock:
                 self.driver = driver
-                self.device_id_protector = RailDeviceIdProtector(driver, self.log) if RailDeviceIdProtector else None
+                self.device_id_protector = (
+                    RailDeviceIdProtector(driver, self.log, warn_callback=lambda message: self.log(message, "WARN"))
+                    if RailDeviceIdProtector else None
+                )
         return driver
 
     def _owns_context(self):

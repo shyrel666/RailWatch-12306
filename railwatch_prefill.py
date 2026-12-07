@@ -19,6 +19,7 @@ from selenium.common.exceptions import (
 )
 
 from railwatch_config_contract import parse_codes, parse_passenger_names
+from railwatch_dates import current_confirmed_dates
 from railwatch_order_page import (
     ConfirmationOutcome,
     OrderPage,
@@ -42,6 +43,7 @@ from railwatch_selectors import (
     PREFILL_SAVE_BTN_ID,
 )
 from railwatch_task import TaskCancelled
+from railwatch_time import resolve_optional_beijing_timestamp
 
 BEIJING_TZ = dt.timezone(dt.timedelta(hours=8))
 QUERY_INIT_URL = "https://kyfw.12306.cn/otn/leftTicket/init?linktypeid=dc"
@@ -1185,18 +1187,17 @@ class PrefillAdapter:
             # Review evidence only; it rides on the marker this click already writes.
             detail["unlock_wait_ms"] = unlock_wait_ms
         for attempt in range(self.BUY_CLICK_ATTEMPTS):
-            if self.stop():
+            if order_page.action_stopped():
                 return False
             try:
                 order_page.mark("prefill_submit", detail)
+                if order_page.action_stopped():
+                    return False
                 button.click()
                 return True
             except (StaleElementReferenceException, ElementClickInterceptedException, ElementNotInteractableException) as exc:
                 order_page.mark("prefill_click_rejected", {"kind": type(exc).__name__})
-            try:
-                button, _ = self._prepare_candidate_button(plan, cand, 0.3)
-            except TaskCancelled:
-                return False
+            button, _ = self._prepare_candidate_button(plan, cand, 0.3)
             if button is None:
                 return False
         return False
@@ -1243,12 +1244,16 @@ class PrefillAdapter:
                     return order_page._post_submit(intent, False)
                 if snap.get("quietCar") or needs_person(snap):
                     return direct
+                if order_page.action_stopped():
+                    return order_page._stopped_result(True)
                 if snap.get("confirmation"):
                     confirm = order_page.confirmation_button()
                     if confirm is not None:
                         if not self._confirmation_matches(intent):
                             return OrderResult("verification", "官方确认弹窗与本次订单不一致或无法核对，尚未确认提交，请在官方页面核对")
                         order_page.mark("regular_submit")
+                        if order_page.action_stopped():
+                            return order_page._stopped_result(True)
                         if seat_preference != "无偏好":
                             if preference_handler is None and getattr(self, "_last_confirmation_no_seat_pref", False):
                                 self.log(f"官方预填直连确认暂不支持自选席位（{seat_preference}），将按官方分配继续。")
@@ -1318,6 +1323,7 @@ class PrefillAdapter:
         # One budget for the whole task: every retry is another official request.
         retry_delays = [ms / 1000.0 for ms in ORDER_POLICIES["prefill_presale_retry_delays_ms"]]
         presale_retries = 0
+        auto_stop_ts = resolve_optional_beijing_timestamp(cfg.get("auto_stop_at"), "自动停止时间")
 
         def fallback(cand, stage):
             message = FALLBACK_MESSAGES.get(stage, "官方预填暂不可用，已回退常规余票查询。")
@@ -1327,16 +1333,20 @@ class PrefillAdapter:
             return PrefillExecutionOutcome("fallback_to_query", tuple(sold_out_list), last_intent, last_result)
 
         for idx, cand in enumerate(plan.candidates):
-            if self.stop():
-                return PrefillExecutionOutcome("handled", tuple(sold_out_list), last_intent, last_result)
+            def submission_allowed():
+                now = self.now()
+                dates = current_confirmed_dates(cfg, now)
+                return (auto_stop_ts is None or now < auto_stop_ts) and (dates is None or cand.date in dates)
 
             while True:
-                if self.stop():
+                if self.stop() or not submission_allowed():
                     return PrefillExecutionOutcome("handled", tuple(sold_out_list), last_intent, last_result)
 
                 wait_budget = unlock_timeout if idx == 0 and presale_retries == 0 else min(0.5, unlock_timeout)
                 wait_started = time.monotonic()
                 button, stage = self._prepare_candidate_button(plan, cand, wait_budget)
+                if self.stop() or not submission_allowed():
+                    return PrefillExecutionOutcome("handled", tuple(sold_out_list), last_intent, last_result)
                 if button is None:
                     return fallback(cand, stage)
                 unlock_wait_ms = round((time.monotonic() - wait_started) * 1000, 3)
@@ -1357,9 +1367,6 @@ class PrefillAdapter:
                     err_res = OrderResult("unknown", "无法取得订单提交权限，请先核对未完成订单和本地存储")
                     return PrefillExecutionOutcome("handled", tuple(sold_out_list), intent, err_res)
 
-                if on_order:
-                    on_order(intent, OrderResult("submitting"))
-
                 def mark(stage, detail_payload=None, iid=intent.intent_id):
                     order_journal.mark(run_id, stage, iid, detail_payload)
                     if on_stage and stage in ("regular_confirm_dispatched", "regular_auto_reconcile"):
@@ -1368,35 +1375,40 @@ class PrefillAdapter:
                         except Exception:
                             self.log("预填进度显示暂未更新，订单处理继续。")
 
-                order_page = OrderPage(
-                    self.driver,
-                    self.stop,
-                    self.wait,
-                    mark,
-                    allow_fixture=self.allow_fixture,
-                    log=self.log,
-                    poll_interval=0.05,
-                    trip_route=(cfg.get("from_station_cn", ""), cfg.get("to_station_cn", "")),
-                )
                 try:
-                    if self._deliver_buy_click(button, plan, cand, order_page, unlock_wait_ms):
-                        result = self._resolve_after_buy_click(
-                            intent,
-                            order_page,
-                            seat_preference=seat_preference,
-                            preference_handler=preference_handler,
-                        )
-                    else:
-                        result = OrderResult("not_submitted", "预填购票点击未送达官方页面，尚未提交", no_order=True,
-                                             evidence={"click_rejected": True})
+                    if on_order:
+                        on_order(intent, OrderResult("submitting"))
+                    order_page = OrderPage(
+                        self.driver, self.stop, self.wait, mark, allow_fixture=self.allow_fixture,
+                        log=self.log, poll_interval=0.05,
+                        trip_route=(cfg.get("from_station_cn", ""), cfg.get("to_station_cn", "")),
+                    )
+                    order_page.submission_allowed = submission_allowed
+                    try:
+                        if self._deliver_buy_click(button, plan, cand, order_page, unlock_wait_ms):
+                            result = self._resolve_after_buy_click(
+                                intent, order_page, seat_preference=seat_preference, preference_handler=preference_handler,
+                            )
+                        elif order_page.action_stopped():
+                            result = order_page._stopped_result(False)
+                        else:
+                            result = OrderResult("not_submitted", "预填购票点击未送达官方页面，尚未提交", no_order=True,
+                                                 evidence={"click_rejected": True})
+                    except Exception as exc:
+                        self.log(f"预填自动提交中断（{type(exc).__name__}），将核对订单状态。")
+                        result = order_page.result(intent, submitted=True)
+                    if result.status == "unknown" and result.reason == "官方提示余票不足":
+                        result = order_page.reconcile(intent, navigate=False)
                 except TaskCancelled:
-                    result = OrderResult("unknown", "提交过程中任务已停止，请核对官方订单")
-                except Exception as exc:
-                    self.log(f"预填自动提交中断（{type(exc).__name__}），将核对订单状态。")
-                    result = order_page.result(intent, submitted=True)
-
-                if result.status == "unknown" and result.reason == "官方提示余票不足":
-                    result = order_page.reconcile(intent, navigate=False)
+                    result = order_journal.record(intent, OrderResult("unknown", "提交过程中任务已停止，请核对官方订单"))
+                    if on_order:
+                        try:
+                            on_order(intent, result)
+                        except Exception:
+                            self.log("订单核对状态已保存，界面更新失败。")
+                    raise
+                except Exception:
+                    result = OrderResult("unknown", "预填购票或核对中断，请核对官方订单，禁止重复提交")
 
                 try:
                     result = order_journal.record(intent, result)

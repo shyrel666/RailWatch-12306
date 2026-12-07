@@ -8,11 +8,13 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, TimeoutException
+
 from railwatch_bridge import RailWatchBridge
 from railwatch_order_page import OrderPage, stations_in_order
 from railwatch_orders import OrderIntent
 from railwatch_policies import ORDER_POLICIES, validate_order_policies
-from railwatch_task import MonitorTask, TaskCancelled
+from railwatch_task import BrowserTabRestoreError, MonitorTask, TaskCancelled, browser_tab_restore_failed, is_session_lost
 from railwatch_train_schedules import TrainSchedules
 from railwatch_trip_check import (ORDER_URL, TAB_STATE_JS, describe_trip, read_existing_orders, trip_conflicts)
 
@@ -58,8 +60,17 @@ class TripConflictTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assertEqual(trip_conflicts([card()], {**other, **changes}, DATES), [])
         city = {**other, "from_station_cn": "天津", "to_station_cn": "北京"}
-        self.assertEqual(trip_conflicts([card()], city, DATES, [("天津南", "北京南")]), [])
-        self.assertEqual(trip_conflicts([card()], city, DATES, [("天津西", "大兴机场")])[0]["from_station"], "天津西")
+        pair = [("天津西", "大兴机场")]
+        self.assertEqual(trip_conflicts([card()], city, DATES, pair), [])
+        scoped = {("天津", "北京", DATES[0]): pair}
+        self.assertEqual(trip_conflicts([card()], city, DATES, scoped)[0]["from_station"], "天津西")
+
+    def test_numeric_fare_does_not_block_an_unrelated_transfer(self):
+        config = {**CONFIG, "train_code": "1461", "from_station_cn": "大兴机场", "to_station_cn": "北京西"}
+        paid = card(text=card()["text"] + " 1461元")
+        self.assertEqual(trip_conflicts([paid], config, DATES), [])
+        paid["train_codes"] = ["1461"]
+        self.assertEqual(trip_conflicts([paid], config, DATES)[0]["train"], "1461")
 
     def test_only_a_configured_passenger_on_a_task_date_counts(self):
         self.assertEqual(trip_conflicts([card(passengers=["别人"])], CONFIG, DATES), [])
@@ -128,8 +139,8 @@ class FakeTabs:
         self.driver.current_window_handle = "main"
         self.driver.window_handles = self.handles
         self.driver.timeouts.page_load = 30
-        self.driver.switch_to.new_window.side_effect = self.open_tab
-        self.driver.switch_to.window.side_effect = lambda handle: setattr(self.driver, "current_window_handle", handle)
+        self.driver.execute.side_effect = self.execute
+        self.driver.set_page_load_timeout.side_effect = lambda value: setattr(self.driver.timeouts, "page_load", value)
         self.driver.close.side_effect = self.close_tab
         self.driver.execute_script.side_effect = lambda script: {"active": [self.active], "loading": self.loading}
         self.page = Mock(spec=OrderPage)
@@ -139,9 +150,22 @@ class FakeTabs:
         self.page.snapshot = Mock(side_effect=self.snapshot)
         self.page._recovery_tab = Mock(return_value=self.tab)
 
-    def open_tab(self, kind):
-        self.handles.append("temporary")
-        self.driver.current_window_handle = "temporary"
+    def execute(self, command, params):
+        if command == "newWindow":
+            self.handles.append("temporary")
+            return {"value": {"handle": "temporary"}}
+        assert command == "switchToWindow"
+        assert params["handle"] in self.handles
+        self.driver.current_window_handle = params["handle"]
+        return {"value": None}
+
+    def fail_original_tab_restore(self, failure):
+        def execute(command, params):
+            if command == "switchToWindow" and params["handle"] == "main":
+                raise failure
+            return self.execute(command, params)
+
+        self.driver.execute.side_effect = execute
 
     def close_tab(self):
         self.closed.append(self.driver.current_window_handle)
@@ -162,7 +186,7 @@ class FakeTabs:
         case.assertEqual(self.closed, ["temporary"])
         case.assertEqual(self.handles, ["main"])
         case.assertEqual(self.driver.current_window_handle, "main")
-        case.assertEqual(self.driver.set_page_load_timeout.call_args.args, (30,))
+        case.assertEqual(self.driver.timeouts.page_load, 30)
 
 
 class ReadExistingOrdersTests(unittest.TestCase):
@@ -258,6 +282,88 @@ class ReadExistingOrdersTests(unittest.TestCase):
         self.assertEqual(timing, {"navigation_ms": 20000})
         tabs.assert_restored(self)
 
+    def test_initial_switch_failure_closes_created_tab_without_changing_timeout(self):
+        tabs = FakeTabs([], [card()])
+        switch_error = RuntimeError("initial switch failed")
+        failed = False
+
+        def execute(command, params):
+            nonlocal failed
+            if command == "switchToWindow" and params["handle"] == "temporary" and not failed:
+                failed = True
+                raise switch_error
+            return tabs.execute(command, params)
+
+        tabs.driver.execute.side_effect = execute
+        with self.assertRaises(RuntimeError) as error:
+            tabs.read()
+        self.assertIs(error.exception, switch_error)
+        tabs.assert_restored(self)
+        tabs.driver.get.assert_not_called()
+        tabs.driver.set_page_load_timeout.assert_not_called()
+
+    def test_close_failure_preserves_navigation_error_and_restores_original_and_timeout(self):
+        tabs = FakeTabs([], [])
+        navigation_error = RuntimeError("navigation failed")
+        tabs.driver.get.side_effect = navigation_error
+        tabs.driver.close.side_effect = RuntimeError("close failed")
+        with self.assertRaises(RuntimeError) as error:
+            tabs.read()
+        self.assertIs(error.exception, navigation_error)
+        self.assertIn("未能关闭临时浏览器标签页", error.exception.__notes__)
+        self.assertEqual(tabs.driver.current_window_handle, "main")
+        self.assertEqual(tabs.driver.timeouts.page_load, 30)
+
+    def test_failed_original_tab_restore_is_reported_even_with_navigation_error(self):
+        for navigation_error in (None, RuntimeError("navigation failed")):
+            with self.subTest(navigation_error=navigation_error):
+                tabs = FakeTabs([], [])
+                tabs.driver.get.side_effect = navigation_error
+                tabs.fail_original_tab_restore(NoSuchWindowException("original tab closed"))
+                expected = RuntimeError if navigation_error else BrowserTabRestoreError
+                with self.assertRaises(expected) as error:
+                    tabs.read()
+                if navigation_error:
+                    self.assertIs(error.exception, navigation_error)
+                self.assertTrue(browser_tab_restore_failed(error.exception))
+                self.assertFalse(is_session_lost(error.exception))
+                self.assertEqual(tabs.closed, ["temporary"])
+                self.assertEqual(tabs.driver.timeouts.page_load, 30)
+
+    def test_session_loss_during_cleanup_preserves_primary_failures_and_control_signals(self):
+        for primary in (None, TimeoutException("navigation failed"), TaskCancelled(), KeyboardInterrupt(), SystemExit()):
+            with self.subTest(primary=type(primary).__name__):
+                tabs = FakeTabs([], [])
+                session_error = InvalidSessionIdException("browser session closed")
+                # A cause unrelated to cleanup must not affect the classification.
+                if isinstance(primary, TimeoutException):
+                    primary.__cause__ = session_error
+                    self.assertFalse(is_session_lost(primary))
+                tabs.driver.get.side_effect = primary
+                tabs.fail_original_tab_restore(session_error)
+                expected = session_error if primary is None else primary
+
+                with self.assertRaises(type(expected)) as error:
+                    tabs.read()
+
+                self.assertIs(error.exception, expected)
+                self.assertEqual(is_session_lost(error.exception), primary is None or isinstance(primary, Exception))
+                self.assertFalse(browser_tab_restore_failed(error.exception))
+                self.assertEqual(tabs.closed, ["temporary"])
+                self.assertEqual(tabs.driver.timeouts.page_load, 30)
+
+    def test_session_loss_while_closing_takes_priority_over_single_tab_restore_failure(self):
+        tabs = FakeTabs([], [])
+        session_error = InvalidSessionIdException("browser closed while closing the temporary tab")
+        tabs.driver.close.side_effect = session_error
+        tabs.fail_original_tab_restore(NoSuchWindowException("original tab closed"))
+
+        with self.assertRaises(InvalidSessionIdException) as error:
+            tabs.read()
+
+        self.assertIs(error.exception, session_error)
+        self.assertEqual(tabs.driver.timeouts.page_load, 30)
+
     def test_cancellation_unwinds_and_restores_the_original_tab(self):
         tabs = FakeTabs([], [])
         tabs.page.stop.side_effect = lambda: tabs.elapsed >= 0.5
@@ -268,7 +374,7 @@ class ReadExistingOrdersTests(unittest.TestCase):
         before.page.stop.return_value = True
         with self.assertRaises(TaskCancelled):
             before.read()
-        before.driver.switch_to.new_window.assert_not_called()
+        before.driver.execute.assert_not_called()
 
 
 class BridgeTripCheckTests(unittest.TestCase):
@@ -364,11 +470,37 @@ class BridgeTripCheckTests(unittest.TestCase):
         self.assertNotIn("EDEMOORDER1", str(logs))
 
     def test_lost_browser_session_is_not_swallowed(self):
-        from selenium.common.exceptions import InvalidSessionIdException
         bridge, task, _ = self.bridge()
         with patch("railwatch_bridge.read_existing_orders", side_effect=InvalidSessionIdException("gone")), \
                 self.assertRaises(InvalidSessionIdException):
             bridge._existing_trip_blocks(bridge.driver, task.config, task)
+
+    def test_session_lost_during_trip_cleanup_escapes_without_a_tab_restore_prompt(self):
+        bridge, task, _ = self.bridge()
+        tabs = FakeTabs([], [])
+        bridge.driver = tabs.driver
+        navigation_error = TimeoutException("navigation failed")
+        tabs.driver.get.side_effect = navigation_error
+        tabs.fail_original_tab_restore(InvalidSessionIdException("browser session closed"))
+
+        with self.assertRaises(TimeoutException) as error:
+            bridge._existing_trip_blocks(bridge.driver, task.config, task)
+
+        self.assertIs(error.exception, navigation_error)
+        self.assertTrue(is_session_lost(error.exception))
+        self.assertFalse(bridge.state.human_action)
+
+    def test_failed_original_tab_restore_stops_the_task_after_a_navigation_error(self):
+        bridge, task, _ = self.bridge()
+        tabs = FakeTabs([], [])
+        bridge.driver = tabs.driver
+        tabs.driver.get.side_effect = RuntimeError("navigation failed")
+        tabs.fail_original_tab_restore(NoSuchWindowException("original tab closed"))
+        self.assertTrue(bridge._existing_trip_blocks(bridge.driver, task.config, task))
+        self.assertTrue(task.cancel.is_set())
+        self.assertIn("未能恢复原浏览器标签页", bridge.state.human_action["message"])
+        self.assertEqual(tabs.closed, ["temporary"])
+        self.assertEqual(tabs.driver.timeouts.page_load, 30)
 
     def test_check_is_skipped_close_to_the_sale_without_touching_the_browser(self):
         lead = ORDER_POLICIES["trip_check_min_lead_seconds"]
@@ -401,13 +533,25 @@ class BridgeTripCheckTests(unittest.TestCase):
         self.assertFalse(blocked)
         read.assert_not_called()
 
-    def test_last_seen_station_pairs_of_target_trains_extend_the_route_match(self):
-        bridge, task, _ = self.bridge({**CONFIG, "train_code": "G8848", "from_station_cn": "天津", "to_station_cn": "北京"})
-        self.assertFalse(self.check(bridge, task, [card()])[0])
-        bridge, task, _ = self.bridge({**CONFIG, "train_code": "G8848", "from_station_cn": "天津", "to_station_cn": "北京"})
-        bridge.train_schedules.observe([{"train": "G8848", "from_station": "天津西", "to_station": "大兴机场",
-                                         "departure_time": "15:00", "arrival_time": "15:53", "arrival_day_offset": 0}], "2026-11-24")
-        self.assertTrue(self.check(bridge, task, [card()])[0])
+    def test_cached_station_pairs_require_the_same_query_and_travel_date(self):
+        config = {**CONFIG, "train_code": "G8848", "from_station_cn": "天津", "to_station_cn": "北京",
+                  "date_range": "±1天"}
+        rows = [{"train": "G8848", "from_station": "天津西", "to_station": "大兴机场",
+                 "departure_time": "15:00", "arrival_time": "15:53", "arrival_day_offset": 0}]
+        for query, day, blocked in ((None, "2026-11-24", False),
+                                    ({**config, "to_station_cn": "大兴机场"}, "2026-11-24", False),
+                                    (config, "2026-11-23", False), (config, "2026-11-24", True)):
+            with self.subTest(query=query, day=day):
+                bridge, task, _ = self.bridge(config)
+                if query is None:
+                    bridge.train_schedules.observe(rows, day)
+                else:
+                    bridge.train_schedules.observe_query(rows, day, query)
+                    # Another date in the same scan must not overwrite the first.
+                    bridge.train_schedules.observe_query(rows, "2026-11-23", config)
+                bridge.train_schedules.flush()
+                bridge.train_schedules = TrainSchedules(bridge.data_dir)
+                self.assertEqual(self.check(bridge, task, [card()])[0], blocked)
 
     def test_worker_stops_before_creating_a_monitor_or_preparing_the_prefill(self):
         bridge, task, _ = self.bridge()

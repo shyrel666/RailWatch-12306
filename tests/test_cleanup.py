@@ -195,7 +195,7 @@ function Stop-Process {
         self.addCleanup(lambda: bridge.notification_service.close())
         bridge.state = replace(bridge.state, login_ready=True, query_ready=True, environment_ready=True)
         bridge.query_results = [{"train_code": "G1"}]
-        bridge._chromedriver_repair_failed = True
+        bridge._chromedriver_repair_error = ("158", "network unavailable")
         bridge.save_preferences(auto_rehearsal=True)
         with patch.object(bridge.order_journal, "pending", return_value={"status": "unknown"}), patch("railwatch_bridge.release_orphan_browsers") as release:
             with self.assertRaisesRegex(RuntimeError, "未完成订单"):
@@ -209,7 +209,7 @@ function Stop-Process {
         self.assertFalse(bridge.state.query_ready)
         self.assertFalse(bridge.state.environment_ready)
         self.assertEqual(bridge.query_results, [])
-        self.assertFalse(bridge._chromedriver_repair_failed)
+        self.assertIsNone(bridge._chromedriver_repair_error)
         self.assertFalse(bridge.load_preferences()["auto_rehearsal"])
         self.assertEqual(bridge.order_journal.recent_runs()["items"], [])
 

@@ -12,6 +12,15 @@ def beijing_now(timestamp=None):
     return datetime.fromtimestamp(timestamp, BEIJING_TZ) if timestamp is not None else datetime.now(BEIJING_TZ)
 
 
+def current_confirmed_dates(config, timestamp):
+    """Recheck saved dates without expanding a range around the last query."""
+    dates = config.get("_confirmed_dates", config.get("_alternate_dates"))
+    if dates is None:
+        return None
+    today = beijing_now(timestamp).date()
+    return [day for day in dates if 0 <= (validate_travel_date(day) - today).days < PRESALE_WINDOW_DAYS]
+
+
 def validate_travel_date(value: str) -> date:
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         raise ValueError("出行日期必须使用 YYYY-MM-DD 格式。")

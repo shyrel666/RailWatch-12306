@@ -22,8 +22,7 @@ import random
 import time
 import math
 from typing import Optional, Callable
-
-from railwatch_config_contract import redact_sensitive_text
+from urllib.parse import urlsplit
 
 
 def apply_chrome_launch_hardening(options) -> None:
@@ -34,7 +33,6 @@ def apply_chrome_launch_hardening(options) -> None:
     """
     options.add_argument("--disable-blink-features=AutomationControlled")
     options.add_experimental_option("excludeSwitches", ["enable-automation", "enable-logging"])
-    options.add_experimental_option("useAutomationExtension", False)
 
 
 def build_automation_hygiene_script() -> str:
@@ -78,19 +76,19 @@ def inject_automation_hygiene(driver) -> bool:
 
 
 class RailDeviceIdProtector:
-    """
-    RAIL_DEVICEID consistency tracker.
+    """Record the device ID after login and warn on confirmed changes or loss."""
 
-    This app does not silently restore or rewrite 12306 cookies. It records the
-    device id observed after user login and warns if the official page changes
-    or clears it during a session.
-    """
-    
-    def __init__(self, driver, log_callback: Optional[Callable[[str], None]] = None):
+    def __init__(
+        self, driver, log_callback: Optional[Callable[[str], None]] = None,
+        *, warn_callback: Optional[Callable[[str], None]] = None,
+    ):
         self.driver = driver
         self.log = log_callback or (lambda x: print(x))
+        self._warn = warn_callback or self.log
         self.saved_device_id: Optional[str] = None
-    
+        self._saved_scope: Optional[tuple[str, str]] = None
+        self._reported_statuses: set[str] = set()
+
     def get_current_device_id(self) -> Optional[str]:
         """获取当前页面的 RAIL_DEVICEID"""
         try:
@@ -101,30 +99,96 @@ class RailDeviceIdProtector:
             return None
         except Exception:
             return None
-    
+
+    def _read_device_cookie(self) -> Optional[tuple[str, Optional[dict]]]:
+        try:
+            current_url = self.driver.current_url
+            url = urlsplit(current_url)
+            if (
+                url.scheme != "https" or url.hostname != "kyfw.12306.cn"
+                or url.port not in (None, 443) or url.username is not None
+            ):
+                return None
+            cookies = self.driver.get_cookies()
+            # Navigation during the WebDriver read makes absence inconclusive.
+            if self.driver.current_url != current_url or not isinstance(cookies, list):
+                return None
+            matches = []
+            for cookie in cookies:
+                if not isinstance(cookie, dict) or not isinstance(cookie.get("name"), str):
+                    return None
+                if cookie["name"] == "RAIL_DEVICEID":
+                    matches.append(cookie)
+        except Exception:
+            return None
+        if len(matches) > 1:
+            return None
+        return url.path or "/", matches[0] if matches else None
+
+    @staticmethod
+    def _cookie_scope(cookie: dict) -> Optional[tuple[str, str]]:
+        domain, path = cookie.get("domain"), cookie.get("path")
+        if not isinstance(domain, str) or not isinstance(path, str) or not path.startswith("/"):
+            return None
+        domain = domain.lower()
+        if domain.removeprefix(".") not in ("12306.cn", "kyfw.12306.cn"):
+            return None
+        return domain, path
+
+    @staticmethod
+    def _path_matches(request_path: str, cookie_path: str) -> bool:
+        prefix = cookie_path if cookie_path.endswith("/") else cookie_path + "/"
+        return request_path == cookie_path or request_path.startswith(prefix)
+
     def save_device_id(self) -> bool:
         """Record the current RAIL_DEVICEID after a verified user login."""
-        device_id = self.get_current_device_id()
-        if not device_id:
-            self.log("⚠️ 未检测到 RAIL_DEVICEID。")
+        observation = self._read_device_cookie()
+        if observation is None:
+            return False
+        path, cookie = observation
+        if cookie is None:
+            return False
+        scope = self._cookie_scope(cookie)
+        device_id = cookie.get("value")
+        if scope is None or not self._path_matches(path, scope[1]):
+            return False
+        if not isinstance(device_id, str) or not device_id:
             return False
         self.saved_device_id = device_id
-        self.log(f"💾 已记录 RAIL_DEVICEID: {redact_sensitive_text(device_id, keep_start=6, keep_end=4)}")
+        self._saved_scope = scope
+        self._reported_statuses.clear()
+        self.log("💾 已记录 RAIL_DEVICEID。")
         return True
 
+    def check_status(self) -> str:
+        """Compare the recorded ID in its cookie scope and report confirmed problems once."""
+        if not self.saved_device_id or self._saved_scope is None:
+            return "unknown"
+        observation = self._read_device_cookie()
+        if observation is None:
+            return "unknown"
+        path, cookie = observation
+        if not self._path_matches(path, self._saved_scope[1]):
+            return "unknown"
+        value = ""
+        if cookie is not None:
+            value = cookie.get("value")
+            if self._cookie_scope(cookie) != self._saved_scope or not isinstance(value, str):
+                return "unknown"
+        if value == self.saved_device_id:
+            self._reported_statuses.clear()
+            return "consistent"
+        status = "changed" if value else "missing"
+        if status not in self._reported_statuses:
+            self._reported_statuses.add(status)
+            detail = "变化" if value else "缺失"
+            self._warn(f"⚠️ RAIL_DEVICEID 已{detail}，请留意官方页面是否要求重新验证。")
+        return status
+
     def check_consistency(self) -> bool:
-        """Return False if the observed device id changed after being recorded."""
-        if not self.saved_device_id:
-            return True
-        current_id = self.get_current_device_id()
-        if not current_id:
-            self.log("⚠️ RAIL_DEVICEID 已缺失，请留意官方页面是否要求重新验证。")
-            return False
-        if current_id != self.saved_device_id:
-            self.log("⚠️ RAIL_DEVICEID 已变化，请留意官方页面是否要求重新验证。")
-            return False
-        return True
-    
+        """Return whether there is no baseline or the recorded ID is confirmed."""
+        return not self.saved_device_id or self.check_status() == "consistent"
+
     def check_and_restore(self) -> bool:
         """Deprecated compatibility wrapper. Does not restore cookies."""
         return self.check_consistency()

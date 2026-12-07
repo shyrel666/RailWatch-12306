@@ -1,8 +1,10 @@
 """Train number prefixes come from one shared table, including 12306's 2026 X, N and V prefixes."""
 import copy
 import datetime as dt
+import json
 import os
 import re
+import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
@@ -13,7 +15,7 @@ import railwatch_train_schedules as train_schedules_module
 from gui_12306_0 import TicketMonitor
 from railwatch_alternate_plan import AlternateChoice
 from railwatch_config_contract import TRAIN_CODE_VALUE_PATTERN
-from railwatch_order_page import SNAPSHOT_JS, OrderPage
+from railwatch_order_page import SNAPSHOT_JS, OrderPage, record_matches
 from railwatch_orders import OrderIntent
 from railwatch_policies import TRAIN_CODE_PREFIX, TRAIN_CODE_TABLE, validate_train_codes
 from railwatch_query import MissingTargets
@@ -42,6 +44,35 @@ class TrainCodeTableTests(unittest.TestCase):
 
 
 class TrainCodeUseTests(unittest.TestCase):
+    def test_numeric_order_titles_and_rehearsal_match_without_using_fares(self):
+        from railwatch_rehearsal_drill import TEMPLATE
+
+        fixture = Path(__file__).with_name("fixtures") / "regular-unpaid-order.html"
+        script = r"""
+        const {JSDOM} = require('jsdom');
+        const {html, drill, snapshot} = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+        function read(source, rehearsal) {
+          const {window:w} = new JSDOM(source, {runScripts:'dangerously', url:'file:///order.html'});
+          w.HTMLElement.prototype.getClientRects = () => [1];
+          Object.defineProperty(w.HTMLElement.prototype, 'innerText', {get(){return this.textContent}});
+          if (rehearsal) w.record();
+          return w.Function(snapshot)().orders[0];
+        }
+        process.stdout.write(JSON.stringify([read(html, false), read(drill, true)]));
+        """
+        for code in ("1461", "12345"):
+            target = OrderIntent("regular", code, "2026-10-12", "北京南", "上海虹桥", "二等座", ("张三",))
+            data = {**vars(target), "choices": []}
+            payload = {"html": fixture.read_text(encoding="utf-8").replace("G9", code).replace("661.0元", "4321元"),
+                       "drill": TEMPLATE.replace("__DATA__", json.dumps(data)), "snapshot": SNAPSHOT_JS}
+            result = subprocess.run(["node", "-e", script], input=json.dumps(payload), capture_output=True,
+                                    encoding="utf-8", cwd=fixture.parents[2], check=True, timeout=20)
+            official, rehearsal = json.loads(result.stdout)
+            self.assertEqual(official["train_codes"], [code])
+            self.assertTrue(record_matches(official, target))
+            self.assertFalse(record_matches(official, replace(target, train_code="4321")))
+            self.assertTrue(record_matches(rehearsal, target))
+
     def test_config_and_query_rows_accept_renumbered_and_legacy_codes(self):
         for code in (*RENUMBERED, *LEGACY):
             with self.subTest(code=code):

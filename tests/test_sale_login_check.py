@@ -19,6 +19,7 @@ class SaleLoginCheckTests(unittest.TestCase):
         self.bridge = RailWatchBridge(directory.name, event_callback=lambda _: None)
         self.addCleanup(self.bridge.notification_service.close)
         self.bridge.driver = Mock()
+        self.bridge.driver.execute.return_value = {"value": {"script": 3000}}
         self.bridge.driver.execute_async_script.return_value = "ok"
         self.bridge._check_device_id_consistency = Mock()
         self.bridge._task = self.task = MonitorTask({})

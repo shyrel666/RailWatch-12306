@@ -2,7 +2,7 @@
 
 12306's 2026 renumbering keeps each service's stations and times and changes only the number,
 so a saved train that stops appearing can be matched to a listed train with the same timetable.
-Suggestions only: nothing here changes which trains a task matches or books.
+Only observations tied to a specific query and travel date can inform trip conflicts.
 """
 from __future__ import annotations
 
@@ -51,11 +51,21 @@ class TrainSchedules:
             schedule = _schedule(entry)
             if schedule is None or not isinstance(entry.get("seen_date"), str) or type(entry.get("seen_at")) not in (int, float):
                 continue
+            queries = entry.get("queries")
             self._items[(entry["train"], schedule["from_station"], schedule["to_station"])] = {
-                "train": entry["train"], **schedule, "seen_date": entry["seen_date"], "seen_at": entry["seen_at"]}
+                "train": entry["train"], **schedule, "seen_date": entry["seen_date"], "seen_at": entry["seen_at"],
+                "queries": [q for q in queries if isinstance(q, list) and len(q) == 3
+                            and all(isinstance(v, str) and v for v in q)] if isinstance(queries, list) else []}
 
     def observe(self, rows, travel_date: str) -> None:
         """Remember the timetable of every fully read row of one complete result."""
+        self._observe(rows, travel_date, None)
+
+    def observe_query(self, rows, travel_date, config):
+        query = [config.get("from_station_cn"), config.get("to_station_cn"), travel_date]
+        self._observe(rows, travel_date, query if all(query) else None)
+
+    def _observe(self, rows, travel_date, query):
         now = time.time()
         with self._lock:
             for row in rows or []:
@@ -64,9 +74,13 @@ class TrainSchedules:
                     continue
                 key = (row["train"], schedule["from_station"], schedule["to_station"])
                 previous = self._items.get(key)
-                entry = {"train": row["train"], **schedule, "seen_date": travel_date, "seen_at": now}
+                queries = previous["queries"] if previous else []
+                if query and query not in queries:
+                    queries = [*queries, query][-MAX_ENTRIES:]
+                entry = {"train": row["train"], **schedule, "seen_date": travel_date, "seen_at": now,
+                         "queries": queries}
                 self._items[key] = entry
-                if previous is None or any(previous[field] != entry[field] for field in (*FIELDS, "seen_date")):
+                if previous is None or any(previous[field] != entry[field] for field in (*FIELDS, "seen_date", "queries")):
                     self._dirty = True
 
     def routes(self, trains) -> list:
@@ -74,6 +88,17 @@ class TrainSchedules:
         wanted = set(trains or [])
         with self._lock:
             return [(start, end) for (code, start, end) in self._items if code in wanted]
+
+    def query_routes(self, trains):
+        """Index actual station pairs by the exact query origin, destination and travel date."""
+        wanted = set(trains)
+        routes = {}
+        with self._lock:
+            for (code, start, end), entry in self._items.items():
+                if code in wanted:
+                    for query in entry["queries"]:
+                        routes.setdefault(tuple(query), []).append((start, end))
+        return routes
 
     def candidates(self, train: str, rows) -> list:
         """Other listed trains whose stations and times equal those last seen for ``train``."""

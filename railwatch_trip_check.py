@@ -16,7 +16,8 @@ import time
 
 from railwatch_config_contract import parse_codes, parse_passenger_names
 from railwatch_order_page import normalized_date, stations_in_order, train_token
-from railwatch_task import TaskCancelled, browser_tab_lifecycle, driver_call_section, is_session_lost
+from railwatch_task import (TaskCancelled, browser_tab_lifecycle, driver_call_section,
+                            is_session_lost, restore_browser_tab)
 
 ORDER_URL = "https://kyfw.12306.cn/otn/view/train_order.html"
 UNFINISHED_TAB, UNTRAVELED_TAB = "未完成订单", "未出行订单"
@@ -35,14 +36,14 @@ def trip_conflicts(orders, config, dates, known_routes=()):
     """Trips among ``orders`` that the task would buy again, without passenger or order identity.
 
     ``orders`` are OrderPage snapshot records; ``dates`` the task's travel dates;
-    ``known_routes`` the station pairs its target trains were last seen with.
+    ``known_routes`` maps (query origin, destination, date) to observed station pairs.
     """
     passengers = set(parse_passenger_names(config.get("passengers", "")))
     trains = parse_codes(config.get("train_code", ""), upper=True)
     configured = (str(config.get("from_station_cn", "")).strip(), str(config.get("to_station_cn", "")).strip())
-    routes = [route for route in dict.fromkeys([configured, *(tuple(route) for route in known_routes)])
-              if len(route) == 2 and all(route)]
     dates = set(dates)
+    # Legacy station pairs alone cannot establish which query produced them.
+    scoped = known_routes if isinstance(known_routes, dict) else {}
     found = []
     for record in orders or []:
         if not isinstance(record, dict) or not record.get("order_id") or record.get("kind") != "regular":
@@ -57,12 +58,18 @@ def trip_conflicts(orders, config, dates, known_routes=()):
         travel = {normalized_date(match[0]) for match in re.finditer(r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}", text)}
         if len(travel) != 1 or not travel <= dates:
             continue
+        day = next(iter(travel))
+        pairs = scoped.get((*configured, day), ())
+        routes = [pair for pair in (configured, *pairs) if len(pair) == 2 and all(pair)]
         codes = {str(code).upper() for code in record.get("train_codes", [])}
-        train = next((code for code in trains if code in codes or train_token(text, code)), "")
+        # A bare number in the card body may be a fare or a year.
+        numbered = re.findall(r"(?<![0-9A-Za-z])(\d{4,5})\s*次", text)
+        train = next((code for code in trains if code in codes or
+                      (code in numbered if code.isdigit() else train_token(text, code))), "")
         route = next((route for route in routes if stations_in_order(text, *route)), None)
         if not train and route is None:
             continue
-        trip = {"train": train or (next(iter(codes)) if len(codes) == 1 else ""), "date": next(iter(travel)),
+        trip = {"train": train or (next(iter(codes)) if len(codes) == 1 else ""), "date": day,
                 "from_station": route[0] if route else "", "to_station": route[1] if route else ""}
         if trip not in found:
             found.append(trip)
@@ -155,13 +162,17 @@ def read_existing_orders(page, *, url=ORDER_URL, budget=10.0, settle=3.0, timing
         original = driver.current_window_handle
         page_timeout = driver.timeouts.page_load
         temporary = None
+        timeout_changed = False
+        primary_error = None
         try:
             # Capture our handle before cancellation can unwind the operation.
             with browser_tab_lifecycle(driver):
-                driver.switch_to.new_window("tab")
-                temporary = driver.current_window_handle
+                temporary = driver.execute("newWindow", {"type": "tab"})["value"]["handle"]
+                driver.execute("switchToWindow", {"handle": temporary})
             if page.stop():
                 raise TaskCancelled()
+            # The command may change the timeout before its reply is interrupted.
+            timeout_changed = True
             driver.set_page_load_timeout(budget)
             try:
                 driver.get(url)
@@ -187,14 +198,10 @@ def read_existing_orders(page, *, url=ORDER_URL, budget=10.0, settle=3.0, timing
             if untraveled is None:
                 return list(unfinished.values()) or None
             return list(unfinished.values()) + untraveled
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
-            with browser_tab_lifecycle(driver):
-                try:
-                    driver.set_page_load_timeout(page_timeout)
-                except Exception:
-                    pass  # The caller applies its own timeout again after the check.
-                if temporary and temporary != original and temporary in driver.window_handles:
-                    driver.switch_to.window(temporary)
-                    driver.close()
-                if original in driver.window_handles:
-                    driver.switch_to.window(original)
+            restore_browser_tab(driver, original, temporary,
+                                page_load_timeout=page_timeout if timeout_changed else None,
+                                primary_error=primary_error)

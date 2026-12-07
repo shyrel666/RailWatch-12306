@@ -313,6 +313,49 @@ class TemporaryQueryRecoveryTests(unittest.TestCase):
 
 
 class OvernightWorkerTests(unittest.TestCase):
+    def test_waitlist_rechecks_date_after_waiting_across_midnight(self):
+        from railwatch_alternate_editor import AlternateEditor
+        from railwatch_order_page import OrderPage
+
+        day = "2026-10-03"
+        clock = [datetime.fromisoformat(day + "T23:59:59+08:00").timestamp()]
+        button = Mock()
+        editor = AlternateEditor(OrderPage(Mock()), {"_confirmed_dates": [day, "2026-10-04"]})
+        editor.read = Mock(return_value={"date": "2026-10-04", "resultRoot": object(),
+                                         "dates": [{"date": day, "enabled": True, "button": button}]})
+        def wait():
+            clock[0] += 2
+        editor._wait_query = wait
+        editor.page.poll = Mock(return_value=False)
+        with patch("railwatch_alternate_editor.time.time", side_effect=lambda: clock[0]), self.assertRaises(ValueError):
+            editor.select_date(day)
+        button.click.assert_not_called()
+
+    def test_midnight_never_expands_confirmed_query_or_waitlist_dates(self):
+        from railwatch_orders import OrderResult
+
+        before = datetime.fromisoformat("2026-10-03T23:59:59+08:00").timestamp()
+        dates = ["2026-10-16", "2026-10-17"]
+        cfg = {"date": "2026-10-17", "date_range": "±1天", "from_station_cn": "北京", "to_station_cn": "上海",
+               "train_code": "G101", "seat_keyword": "二等座", "passengers": "张三", "alternate_mode": "multiple"}
+        with tempfile.TemporaryDirectory() as directory:
+            bridge = RailWatchBridge(directory)
+            self.addCleanup(bridge.notification_service.close)
+            with patch("railwatch_bridge.time.time", return_value=before), patch("railwatch_bridge.threading.Thread"):
+                bridge.start_monitor(cfg, confirmed=True, expected_dates=dates)
+            task = bridge._task
+            current = lambda: bridge._valid_dates(task.config, before + 2)
+            self.assertEqual(current(), dates)
+            monitor = TicketMonitor(Mock(), task.config, date_provider=current, order_journal=bridge.order_journal,
+                                    log_callback=Mock(), human_action_callback=Mock())
+            monitor._apply_loop_date(1)
+            monitor.row_parser.selected_route = Mock(return_value=None)
+            monitor.alternate_flow.try_alternate_order = Mock(return_value=OrderResult("unknown"))
+            monitor._execute_order(("G101", "二等座", "候补", Mock(), Mock(), "alternate"))
+            self.assertEqual(bridge.order_journal.pending()["config"]["_alternate_dates"], dates)
+            with self.assertRaises(ValueError):
+                bridge._valid_dates(task.config, datetime.fromisoformat("2026-10-18T00:00:00+08:00").timestamp())
+
     def run_worker(self, date_range, *, wake_at="2026-10-04T08:00:00+08:00"):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

@@ -11,6 +11,16 @@ class TaskCancelled(BaseException):
     """Unwind nested Selenium handlers without their broad retry catches."""
 
 
+class BrowserTabRestoreError(RuntimeError):
+    """The driver's original browsing context could not be reselected."""
+
+    browser_tab_restore_failed = True
+
+
+def browser_tab_restore_failed(exc: BaseException) -> bool:
+    return getattr(exc, "browser_tab_restore_failed", False) is True
+
+
 # 用户可以在应用之外关掉受控的 Chrome 窗口。此时缓存的 WebDriver 句柄看上去仍然可用，
 # 只有真正发一条命令才会发现 ChromeDriver 已经不认识这个会话（invalid session id）。
 SESSION_LOST_EXCEPTION_NAMES = frozenset({
@@ -28,6 +38,8 @@ SESSION_LOST_MESSAGE_HINTS = (
 
 def is_session_lost(exc: BaseException) -> bool:
     """判断异常是否表示句柄背后的浏览器会话已经不存在。"""
+    if getattr(exc, "_railwatch_session_lost_during_tab_cleanup", False) is True:
+        return True
     if any(klass.__name__ in SESSION_LOST_EXCEPTION_NAMES for klass in type(exc).__mro__):
         return True
     message = str(exc).lower()
@@ -103,14 +115,8 @@ def driver_call_section(driver):
 
 
 @contextmanager
-def browser_tab_lifecycle(driver):
-    """Allow bounded tab creation/cleanup to finish even during cancellation.
-
-    Only use for tab handles, opening a blank tab, closing our tab and restoring
-    the original handle. Inventory, navigation and page actions stay guarded.
-    Bypass state is thread-local so other threads still observe the call lock
-    and cancellation checks.
-    """
+def _browser_cleanup_commands(driver):
+    """Allow bounded cleanup commands while other threads stay guarded."""
     with driver_call_section(driver):
         bypass_tls = getattr(driver, "__dict__", {}).get("_railwatch_bypass_tls")
         if bypass_tls is None:
@@ -128,6 +134,86 @@ def browser_tab_lifecycle(driver):
                     pass
             else:
                 bypass_tls.depth = depth
+
+
+def browser_tab_lifecycle(driver):
+    """Allow tab handles, opening a blank tab and restoring its browsing context.
+
+    Inventory, navigation and page actions stay guarded.
+    """
+    return _browser_cleanup_commands(driver)
+
+
+@contextmanager
+def scoped_script_timeout(driver, seconds):
+    """Keep the original W3C script timeout. The caller holds the driver-call lock."""
+    previous_timeout = driver.execute("getTimeouts")["value"]["script"]
+    if previous_timeout == seconds * 1000:
+        yield
+        return
+
+    probe_error = None
+    try:
+        driver.set_script_timeout(seconds)
+        yield
+    except BaseException as exc:
+        probe_error = exc
+        raise
+    finally:
+        try:
+            with _browser_cleanup_commands(driver):
+                driver.execute("setTimeouts", {"script": previous_timeout})
+        except Exception as exc:
+            if probe_error is None:
+                raise
+            probe_error.add_note(f"无法恢复浏览器脚本超时（{type(exc).__name__}）。")
+
+
+def restore_browser_tab(driver, original, temporary, *, page_load_timeout=None, primary_error=None):
+    """Attempt each cleanup step and preserve any failure from the tab operation."""
+    close_error = restore_error = timeout_error = None
+    with browser_tab_lifecycle(driver):
+        try:
+            if temporary is not None and temporary != original and temporary in driver.window_handles:
+                driver.execute("switchToWindow", {"handle": temporary})
+                driver.close()
+        except Exception as exc:
+            close_error = exc
+        try:
+            # Use the known handle directly. Selenium's window() may fall back to a name lookup.
+            driver.execute("switchToWindow", {"handle": original})
+        except Exception as exc:
+            restore_error = exc
+        if page_load_timeout is not None:
+            try:
+                driver.set_page_load_timeout(page_load_timeout)
+            except Exception as exc:
+                timeout_error = exc
+
+    session_error = next((error for error in (restore_error, close_error, timeout_error)
+                          if error is not None and is_session_lost(error)), None)
+    if primary_error is None:
+        if session_error is not None:
+            raise session_error
+        if restore_error is not None:
+            raise BrowserTabRestoreError("未能恢复原浏览器标签页") from restore_error
+        if close_error is not None:
+            raise close_error
+        if timeout_error is not None:
+            raise timeout_error
+        return
+    if session_error is not None:
+        if isinstance(primary_error, Exception):
+            primary_error._railwatch_session_lost_during_tab_cleanup = True
+            primary_error.add_note("清理临时标签页时确认浏览器会话已失效")
+        return
+    if restore_error is not None:
+        primary_error.browser_tab_restore_failed = True
+        primary_error.add_note("未能恢复原浏览器标签页")
+    if close_error is not None:
+        primary_error.add_note("未能关闭临时浏览器标签页")
+    if timeout_error is not None:
+        primary_error.add_note("未能恢复浏览器页面加载超时")
 
 
 @dataclass

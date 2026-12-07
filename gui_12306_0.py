@@ -53,7 +53,7 @@ from railwatch_time import (
 )
 from railwatch_preferences import atomic_write_json
 from railwatch_seats import seat_prefix
-from railwatch_task import is_session_lost
+from railwatch_task import TaskCancelled, is_session_lost
 from railwatch_date_plan import DatePlan
 from railwatch_policies import DATE_STRATEGIES, ORDER_POLICIES, QUERY_STRATEGIES
 from railwatch_timing import PhaseTiming
@@ -810,6 +810,8 @@ class TicketMonitor(BaseHandler):
     def _execute_order(self, hit):
         self._timing_step("pre_submit")
         train, seat, _, row, button, action = hit
+        if self.should_stop() or self._stop_at_deadline(time.time()):
+            return True
         if not self.order_journal:
             self._signal_human_action(train, "订单持久化不可用，已停止自动提交")
             return True
@@ -817,6 +819,20 @@ class TicketMonitor(BaseHandler):
         route = self.row_parser.selected_route(row)
         if route:
             intent = replace(intent, from_station=route[0], to_station=route[1])
+        if self.date_provider:
+            self.travel_dates = self.date_provider()
+            if intent.date not in self.travel_dates:
+                raise ValueError("命中日期已失效，请重新核对行程")
+
+        def submission_allowed():
+            if self._stop_at_deadline(time.time()):
+                return False
+            if not self.date_provider:
+                return True
+            dates = self.date_provider()
+            return intent.date in dates and all(choice.date in dates for choice in intent.choices)
+
+        self.order_page.submission_allowed = submission_allowed
         self._intent_id = intent.intent_id
         saved_config = dict(self.cfg)
         if action == "alternate" and self.cfg.get("alternate_mode") == "multiple":
@@ -835,6 +851,8 @@ class TicketMonitor(BaseHandler):
                 if self.on_order:
                     self.on_order(intent, OrderResult("submitting"))
             self.order_page.bind_intent = bind_intent
+        if self.should_stop() or self._stop_at_deadline(time.time()):
+            return True
         try:
             # Intent, submitting and the hit marker share one commit before any click.
             self.order_journal.begin(self.run_id, intent, saved_config,
@@ -842,17 +860,31 @@ class TicketMonitor(BaseHandler):
         except Exception:
             self._signal_human_action(train, "无法取得订单提交权限，请先核对未完成订单和本地存储")
             return True
-        if self.on_order:
-            self.on_order(intent, OrderResult("submitting"))
-        self._finish_query_timing()
-        result = (self.alternate_flow.try_alternate_order(row, train, seat, intent=intent)
-                  if action == "alternate" else self.submit_flow.try_auto_submit(button, seat, intent=intent))
-        if not isinstance(result, OrderResult):
-            result = OrderResult("unknown", "提交适配器未返回可验证的订单结果")
-        if action == "book" and result.status == "unknown" and result.reason == "官方提示余票不足":
-            # Only OrderPage knows whether confirmation was dispatched. A sold-out
-            # message alone must not authorize leaving an ambiguous confirmation.
-            result = self.order_page.reconcile(intent, navigate=False)
+        try:
+            if self.on_order:
+                self.on_order(intent, OrderResult("submitting"))
+            self._finish_query_timing()
+            if self.should_stop() or not submission_allowed():
+                result = OrderResult("not_submitted", "购票前已停止", no_order=True)
+            elif action == "alternate":
+                result = self.alternate_flow.try_alternate_order(row, train, seat, intent=intent)
+            else:
+                result = self.submit_flow.try_auto_submit(button, seat, intent=intent)
+            if not isinstance(result, OrderResult):
+                result = OrderResult("unknown", "提交适配器未返回可验证的订单结果")
+            if action == "book" and result.status == "unknown" and result.reason == "官方提示余票不足":
+                # Only OrderPage knows whether confirmation was dispatched.
+                result = self.order_page.reconcile(intent, navigate=False)
+        except TaskCancelled:
+            result = self.order_journal.record(intent, OrderResult("unknown", "任务已停止，请核对官方订单"))
+            if self.on_order:
+                try:
+                    self.on_order(intent, result)
+                except Exception:
+                    self.log("订单核对状态已保存，界面更新失败。")
+            raise
+        except Exception:
+            result = OrderResult("unknown", "订单操作或核对中断，请核对官方订单，禁止重复提交")
         try:
             result = self.order_journal.record(intent, result)
             self._mark("confirmed_failure" if result.can_fallback else result.status)
@@ -860,8 +892,14 @@ class TicketMonitor(BaseHandler):
             self._signal_human_action(train, "订单结果无法保存，请保留当前页面并核对订单，禁止重新提交")
             return True
         if self.on_order:
-            self.on_order(intent, result)
+            try:
+                self.on_order(intent, result)
+            except Exception:
+                self._signal_human_action(train, "订单结果已保存，界面更新失败，请核对官方订单")
+                return True
         if self.should_stop():
+            return True
+        if result.no_order and self._auto_stop_ts is not None and time.time() >= self._auto_stop_ts:
             return True
         # Only journal-verified failures before submission permit another action.
         # A missing *entry* button is retryable; a missing final submit button or
@@ -1192,7 +1230,7 @@ class TicketMonitor(BaseHandler):
             return
         date = self._snapshot_config.get("date", "")
         if self.train_schedules is not None:
-            self.train_schedules.observe(rows, date)
+            self.train_schedules.observe_query(rows, date, self._snapshot_config)
         if not self.target_trains:
             return
         reached = self.missing_targets.observe(date, self.target_trains, {row.get("train") for row in rows})
@@ -1500,7 +1538,7 @@ class TicketMonitor(BaseHandler):
             train_code, seat_name, seat_value, row_el, action_btn, action_type = hit
             self.log(f"🎯 命中：{train_code} | {seat_name}={seat_value}")
 
-            if self.should_stop():
+            if self.should_stop() or self._stop_at_deadline(time.time()):
                 return True
             if self.query_executor and not self.query_executor.current():
                 self._query_invalidated = True

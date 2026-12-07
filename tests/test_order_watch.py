@@ -4,9 +4,11 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from selenium.common.exceptions import InvalidSessionIdException
+
 from railwatch_bridge import RailWatchBridge
 from railwatch_orders import OrderIntent, OrderResult
-from railwatch_task import MonitorTask
+from railwatch_task import BrowserTabRestoreError, MonitorTask
 
 
 class OrderWatchTests(unittest.TestCase):
@@ -104,6 +106,42 @@ class OrderWatchTests(unittest.TestCase):
         self.assertEqual(self.bridge.state.order["status"], "fulfilled")
         self.assertFalse(self.bridge.state.order["observing"])
         self.page.result.assert_not_called()
+
+    def test_order_observation_stops_if_the_original_tab_cannot_be_restored(self):
+        self.page.probe_known_order.side_effect = BrowserTabRestoreError("restore failed")
+
+        self.observe()
+
+        self.page.probe_known_order.assert_called_once_with(self.intent, "E123456")
+        self.page.result.assert_not_called()
+        self.assertTrue(self.task.cancel.is_set())
+        self.assertIn("未能恢复原订单标签页", self.bridge.state.human_action["message"])
+        self.assertEqual(self.bridge.order_journal.pending()["result"]["status"], "active")
+
+    def test_session_lost_after_order_read_escapes_without_a_tab_restore_prompt(self):
+        session_error = InvalidSessionIdException("browser session closed")
+        driver = Mock(current_window_handle="original", window_handles=["original", "temporary"])
+        driver.execute_script.return_value = {}
+        driver.get.side_effect = session_error
+
+        def execute(command, params):
+            if command == "newWindow":
+                return {"value": {"handle": "temporary"}}
+            self.assertEqual(command, "switchToWindow")
+            if params["handle"] == "original":
+                raise session_error
+            return {"value": None}
+
+        driver.execute.side_effect = execute
+        previous = self.bridge.order_journal.record(self.intent, self.result("active"))
+        with self.assertRaises(InvalidSessionIdException) as error:
+            self.bridge._observe_order(self.task, driver, self.intent, previous)
+
+        self.assertIs(error.exception, session_error)
+        driver.get.assert_called_once()
+        driver.close.assert_called_once()
+        self.assertFalse(self.bridge.state.human_action)
+        self.assertEqual(self.bridge.order_journal.pending()["result"]["status"], "active")
 
     def test_payment_transitions_to_active_then_continues_in_separate_probes(self):
         self.page.result.return_value = self.result("active")

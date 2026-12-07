@@ -16,9 +16,10 @@ from urllib.parse import urlparse
 from selenium.common.exceptions import ElementClickInterceptedException, StaleElementReferenceException
 from selenium.webdriver.common.by import By
 from railwatch_orders import OrderResult
-from railwatch_policies import ORDER_POLICIES, TRAIN_CODE_PREFIX
+from railwatch_policies import ORDER_POLICIES, TRAIN_CODE_BODY, TRAIN_CODE_PREFIX
 from railwatch_selectors import CONFIRM_DIALOG_HELPER_JS, TRANSIENT_ERROR_PATTERN
-from railwatch_task import TaskCancelled
+from railwatch_task import (TaskCancelled, browser_tab_lifecycle, browser_tab_restore_failed,
+                            driver_call_section, is_session_lost, restore_browser_tab)
 from railwatch_alternate_options import FORM_OPTIONS_JS, canonical_deadline, deadline_minutes, form_review, new_train_summary_matches
 
 
@@ -88,6 +89,11 @@ function trainCodes(root) {
   // to a single authoritative train code here.
   const sources=all('[data-train-code],.train-num,.train-number,.ticket-number',root)
     .flatMap(node=>[node.getAttribute('data-train-code')||'',txt(node)]);
+  // The regular card prints the train after the station names in its title.
+  for (const title of all('.order-info-ticket .txt-bold.txt-lg',root)) {
+    const code=/\S\s+(""" + TRAIN_CODE_BODY + r""")\s*次?$/i.exec(txt(title));
+    if (code) sources.push(code[1]);
+  }
   return [...new Set(sources.flatMap(source=>[...source.matchAll(
     /(?:^|[^0-9A-Za-z])(""" + TRAIN_CODE_PREFIX + r"""\d{1,5}|\d{1,5})(?![0-9A-Za-z])/gi
   )].map(match=>match[1].toUpperCase())))];
@@ -588,6 +594,11 @@ class OrderPage:
         self.bind_intent = None
         self.alternate_editor = None
         self.verified_alternate_signature = ""
+        self.submission_allowed = lambda: True
+
+    def action_stopped(self):
+        # A purchase deadline must leave read-only reconciliation available.
+        return self.stop() or not self.submission_allowed()
 
     def _save_timing(self, intent, timing):
         timing.step()
@@ -986,10 +997,10 @@ class OrderPage:
           const no=[...root.querySelectorAll('#qd_cancelDefaultWarningWindowDialog_id')].filter(rwActionReady);
           return yes.length===1&&txt(yes[0])==='仍然选择'&&no.length===1&&txt(no[0])==='取消选择'?yes[0]:null;
         """)
-        if button is None or self.stop():
+        if button is None or self.action_stopped():
             return False
         self.mark("alternate_quiet_confirm")
-        if self.stop():
+        if self.action_stopped():
             return False
         button.click()
         self.log("已自动确认官网静音车厢提示，继续核对原候补行程。")
@@ -1020,8 +1031,10 @@ class OrderPage:
                 if confirmation is not None:
                     # One delivered attempt only: a lost click acknowledgement must
                     # never replay a confirmation that may already have created an order.
+                    if self.action_stopped():
+                        return self._stopped_result(True)
                     self.mark("alternate_confirm_attempt")
-                    if self.stop():
+                    if self.action_stopped():
                         return self._stopped_result(True)
                     try:
                         confirmation.click()
@@ -1062,7 +1075,7 @@ class OrderPage:
         """Retry only clicks rejected before dispatch; ambiguous receipts are observed."""
         def click():
             nonlocal confirm
-            if self.stop():
+            if self.action_stopped():
                 return ConfirmationOutcome.REJECTED
             if confirm is None:
                 result = self.result(intent, submitted=True)
@@ -1076,9 +1089,11 @@ class OrderPage:
                 observed = self.driver.execute_script(CONFIRM_RECEIPT_JS, token, "observe") is True
             except Exception:
                 observed = False
-            if self.stop():
+            if self.action_stopped():
                 return ConfirmationOutcome.REJECTED
             self.mark("regular_confirm_attempt")
+            if self.action_stopped():
+                return self._stopped_result(True)
             try:
                 confirm.click()
             except (ElementClickInterceptedException, StaleElementReferenceException):
@@ -1098,9 +1113,12 @@ class OrderPage:
                         result = self.result(intent, submitted=True)
                         if result.status != "unknown":
                             return result
-                        if self.stop():
+                        if self.action_stopped():
                             return ConfirmationOutcome.REJECTED
+                        self.mark("regular_confirm_attempt")
                         self.log("浏览器点击未触发确认按钮，正在直接触发该按钮的点击事件。")
+                        if self.action_stopped():
+                            return self._stopped_result(True)
                         delivered = self.driver.execute_script(CONFIRM_RECEIPT_JS, token, "dispatch")
                     if delivered is True:
                         self.mark("regular_confirm_dispatched")
@@ -1240,32 +1258,30 @@ class OrderPage:
         return result
 
     def _probe_order_tab(self, intent, known_id, *, max_wait=None):
-        from railwatch_task import browser_tab_lifecycle, driver_call_section
-        with driver_call_section(self.driver):
+        driver = self.driver
+        with driver_call_section(driver):
             if self.stop():
                 raise TaskCancelled()
-            original = self.driver.current_window_handle
+            original = driver.current_window_handle
             temporary = None
+            primary_error = None
             previous_deadline = getattr(self, "_probe_deadline", None)
             if max_wait is not None:
                 self._probe_deadline = time.monotonic() + max_wait
             try:
                 # Capture our handle before cancellation can unwind the operation.
-                with browser_tab_lifecycle(self.driver):
-                    self.driver.switch_to.new_window("tab")
-                    temporary = self.driver.current_window_handle
+                with browser_tab_lifecycle(driver):
+                    temporary = driver.execute("newWindow", {"type": "tab"})["value"]["handle"]
+                    driver.execute("switchToWindow", {"handle": temporary})
                 if self.stop():
                     raise TaskCancelled()
                 return self.reconcile(intent, known_id=known_id, navigate=True)
+            except BaseException as exc:
+                primary_error = exc
+                raise
             finally:
                 self._probe_deadline = previous_deadline
-                with browser_tab_lifecycle(self.driver):
-                    handles = self.driver.window_handles
-                    if temporary and temporary != original and temporary in handles:
-                        self.driver.switch_to.window(temporary)
-                        self.driver.close()
-                    if original in self.driver.window_handles:
-                        self.driver.switch_to.window(original)
+                restore_browser_tab(driver, original, temporary, primary_error=primary_error)
 
     RECOVERY_TAB_TIMEOUT = 5.0
     PROBE_TAB_MAX_WAIT = 20.0
@@ -1293,7 +1309,7 @@ class OrderPage:
         timing = _OrderTiming()
         timing.step("page_load")
         try:
-            if self.stop():
+            if self.action_stopped():
                 return self._stopped_result(submitted)
             if button is not None:
                 button.click()
@@ -1325,11 +1341,12 @@ class OrderPage:
             if not submit: return OrderResult("not_submitted", "提交按钮不可用", no_order=True)
             interrupted = self._pre_submit_result(intent)
             if interrupted: return interrupted
-            if self.stop(): return OrderResult("not_submitted", "提交前已停止", no_order=True)
+            if self.action_stopped(): return self._stopped_result(False)
             stage = "提交订单"
             timing.step("submit")
             self.mark("regular_submit")
             submitted = True  # Set before click: a transport error may follow a successful action.
+            if self.action_stopped(): return self._stopped_result(True)
             submit.click()
             timing.step("confirmation_wait")
             def confirm_or_result():
@@ -1345,6 +1362,8 @@ class OrderPage:
             if confirm is None:
                 confirm = self.button(("#qr_submit_id",))
             if confirm:
+                if self.action_stopped():
+                    return self._stopped_result(submitted)
                 timing.step("confirmation_action")
                 if seat_preference != "无偏好":
                     try:
@@ -1357,7 +1376,7 @@ class OrderPage:
                 # 核对已在点击“提交订单”前完成。弹窗打开时再回读会把乘客在背景页
                 # 和弹窗表格里各读一遍（名单必然不一致），只会白白错失抢票窗口，
                 # 因此自动化模式下弹窗出现后直接确认提交。
-                if self.stop():
+                if self.action_stopped():
                     return self._stopped_result(submitted)
                 self.log("官方确认弹窗已出现，直接点击“确认”提交订单。")
                 stage = "确认订单"
@@ -1367,8 +1386,6 @@ class OrderPage:
                 confirmed_clicked = confirmation is ConfirmationOutcome.DISPATCHED
             timing.step("result_wait")
             return self._post_submit(intent, confirmed_clicked)
-        except TaskCancelled:
-            return self._stopped_result(submitted)
         except Exception as exc:
             # Exception text can contain passenger data and browser internals.
             self.log(f"自动提交在{stage}阶段中断（{type(exc).__name__}）；"
@@ -1386,11 +1403,12 @@ class OrderPage:
         timing = _OrderTiming()
         timing.step("page_load")
         try:
-            if self.stop():
+            if self.action_stopped():
                 return self._stopped_result(submitted)
             # One seat-specific button has already been chosen by the query adapter.
             if button is not None:
                 self.mark("alternate_first_action")
+                if self.action_stopped(): return self._stopped_result(False)
                 button.click()
             def order_page():
                 snap = self.snapshot()
@@ -1403,6 +1421,7 @@ class OrderPage:
             next_step = self.poll(order_page)
             if isinstance(next_step, OrderResult): return next_step
             if next_step is not True and next_step is not None:
+                if self.action_stopped(): return self._stopped_result(False)
                 next_step.click()
             if not self.poll(lambda: self.snapshot().get("details")):
                 return OrderResult("verification", "请检查候补需求清单并进入候补订单页")
@@ -1452,21 +1471,26 @@ class OrderPage:
             review = form_review(intent, options, snap, self.trip_route)
             review["form_signature"] = self.verified_alternate_signature
             self.mark("alternate_form", review)
-            if self.stop(): return OrderResult("not_submitted", "提交前已停止", no_order=True)
+            if self.action_stopped(): return self._stopped_result(False)
             timing.step("submit")
             stage = "提交候补订单"
             self.mark("alternate_submit")
             submitted = True
+            if self.action_stopped(): return self._stopped_result(True)
             submit.click()
             timing.step("result_wait")
             return self.wait_result(intent, confirm_alternate=True)
-        except TaskCancelled:
-            return self._stopped_result(submitted)
-        except ValueError as exc:
-            if self.stop():
-                return self._stopped_result(submitted)
-            return OrderResult("verification", str(exc))
         except Exception as exc:
+            if is_session_lost(exc):
+                if submitted:
+                    return OrderResult("unknown", "受控浏览器会话已失效。已尝试提交，请在官方页面核对原候补订单。")
+                return OrderResult("verification", "受控浏览器会话已失效，尚未点击提交。请重新打开受控浏览器。")
+            if isinstance(exc, ValueError):
+                if self.stop():
+                    return self._stopped_result(submitted)
+                return OrderResult("verification", str(exc))
+            if browser_tab_restore_failed(exc):
+                return OrderResult("unknown", "未能恢复原订单标签页，请在官方页面核对已提交的候补订单。")
             self.log(f"自动候补在{stage}阶段中断（{type(exc).__name__}）；"
                      + ("已尝试提交，需要核对官方订单。" if submitted else "尚未点击提交订单。"))
             result = self.result(intent, submitted=submitted)
