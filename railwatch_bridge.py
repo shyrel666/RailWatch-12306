@@ -2285,8 +2285,6 @@ class RailWatchBridge:
                     with open(path, "r", encoding="utf-8") as handle:
                         payload = json.load(handle)
                 except FileNotFoundError:
-                    if retry:
-                        raise
                     return merge_notification_settings()
                 if not isinstance(payload, dict):
                     raise ValueError("通知设置文件格式无效。")
@@ -2303,10 +2301,13 @@ class RailWatchBridge:
                     self._save_notification_settings(settings)
                 return settings
         except (OSError, RuntimeError, ValueError) as exc:
-            self._notification_read_failed = True
-            if retry:
+            self._notification_read_failed = isinstance(exc, (OSError, RuntimeError))
+            if retry and self._notification_read_failed:
                 raise RuntimeError("通知设置文件仍无法读取，未覆盖原文件。请检查文件占用、权限或内容后重试。") from exc
-            self.log(f"通知设置无法读取，已禁用外部通知通道: {exc}", "WARN")
+            detail = str(exc)
+            if isinstance(exc, ValueError) and "请重新填写" not in detail:
+                detail += " 请重新填写通知设置并保存。"
+            self.log(f"通知设置无法读取，已禁用外部通知通道: {detail}", "WARN")
             return merge_notification_settings()
 
     def _save_notification_settings(self, settings: dict, *, generation: Optional[int] = None) -> None:

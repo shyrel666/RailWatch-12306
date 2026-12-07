@@ -60,6 +60,38 @@ class RailWatchBridgeContractTests(unittest.TestCase):
         self.assertEqual(settings["event_channels"]["hit"], ["email"])
         self.assertEqual(settings["event_channels"]["payment"], [])
 
+    @patch("railwatch_bridge.uses_system_keychain", return_value=False)
+    @patch("railwatch_preferences.uses_system_keychain", return_value=False)
+    def test_notification_settings_can_be_saved_after_corruption_or_manual_deletion(self, *_):
+        from pathlib import Path
+        from railwatch_bridge import RailWatchBridge
+
+        cases = {"invalid JSON": "{", "deleted after lock": "{}"}
+        if os.name == "nt":
+            cases["undecryptable DPAPI"] = '{"email_password": "dpapi:YWJj"}'
+        for scenario, contents in cases.items():
+            with self.subTest(scenario=scenario):
+                directory = temp_data_dir(self)
+                path = Path(directory, "notification_settings.json")
+                path.write_text(contents, encoding="utf-8")
+                if scenario == "deleted after lock":
+                    with patch("railwatch_bridge.open", side_effect=PermissionError("file in use")):
+                        bridge = RailWatchBridge(directory)
+                        with self.assertRaisesRegex(RuntimeError, "仍无法读取.*未覆盖"):
+                            bridge.save_preferences(notification_settings={"email_password": "replacement"})
+                    path.unlink()
+                else:
+                    bridge = RailWatchBridge(directory)
+                    self.assertEqual(path.read_text(encoding="utf-8"), contents)
+                    self.assertTrue(any("请重新填写" in entry["message"] for entry in bridge.log_entries))
+                self.addCleanup(bridge.notification_service.close)
+
+                saved = bridge.save_preferences(notification_settings={"email_password": "replacement"})
+                self.assertTrue(saved["notification_settings"]["email_password_configured"])
+                restored = RailWatchBridge(directory)
+                self.addCleanup(restored.notification_service.close)
+                self.assertEqual(restored.notification_service.settings["email_password"], "replacement")
+
     @unittest.skipUnless(os.name == "nt", "DPAPI is available on Windows")
     def test_dpapi_prefixed_input_is_encrypted_even_when_it_looks_like_a_valid_blob(self):
         from pathlib import Path

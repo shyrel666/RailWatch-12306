@@ -710,6 +710,21 @@ test("closing a failed page bypasses the tray and uses native busy confirmation 
   expect(harness.quit).toHaveBeenCalledOnce();
 });
 
+test("the window close button exits after a page load failure even with close-to-tray enabled", async () => {
+  harness.ready!();
+  // Leave the error dialog open so only the window close event can trigger exit.
+  harness.loadErrorDialog.mockReturnValueOnce(new Promise(() => {}));
+  harness.webListeners.get("did-fail-load")!({}, -6, "missing page", harness.rendererUrl, true);
+  harness.request.mockResolvedValueOnce({ close_to_tray: true });
+  harness.windowListeners.get("close")!({ preventDefault: vi.fn() });
+  await new Promise(resolve => setImmediate(resolve));
+
+  expect(harness.trayInstances).toHaveLength(0);
+  expect(harness.hide).not.toHaveBeenCalled();
+  expect(harness.request).toHaveBeenCalledWith("prepareShutdown", { purpose: "quit" }, { timeoutMs: 45000 });
+  expect(harness.quit).toHaveBeenCalledOnce();
+});
+
 test("a crashed renderer uses a native tray notice and resumes themed confirmations after recovery", async () => {
   harness.ready!();
   harness.webListeners.get("render-process-gone")!();

@@ -415,7 +415,7 @@ async function handleWindowClose(event: Electron.Event): Promise<void> {
   try {
     try {
       const preferences = await pythonRuntime.request<{ close_to_tray?: boolean }>("loadPreferences", {}, { timeoutMs: 5000 });
-      if (preferences.close_to_tray && ensureTray()) {
+      if (!loadErrorShown && preferences.close_to_tray && ensureTray()) {
         if (!trayExplained) {
           const notice = trayCloseNotice(process.platform);
           const acknowledged = await confirmWindowAction({
