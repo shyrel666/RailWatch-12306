@@ -74,6 +74,31 @@ class DriverStartupFallbackTests(unittest.TestCase):
         self.install.assert_not_called()
         self.manager.assert_not_called()
 
+    def test_environment_retry_finds_driver_added_to_data_directory_after_failure(self):
+        self.manager.return_value = {}
+        with patch.object(self.bridge, "_start_connectivity_probe"):
+            self.assertFalse(self.bridge.check_environment()["environment_ready"])
+            local = Path(self.bridge.data_dir, CHROMEDRIVER_NAME)
+            local.touch()
+            self.versions[local] = "158.0.8127.18"
+            self.assertTrue(self.bridge.check_environment()["environment_ready"])
+
+        self.assert_driver_selected(str(local))
+        self.assertEqual(self.bridge.chromedriver_path, str(local))
+        self.install.assert_called_once()
+        self.manager.assert_called_once()
+
+    def test_cached_download_failure_rechecks_replaced_bundle_and_new_environment_override(self):
+        packaged = self.fixture_driver("packaged", "148.0.7778.178")
+        with patch("railwatch_bridge.PACKAGED_CHROMEDRIVER_PATH", packaged):
+            self.assertIsNone(self.bridge._ensure_matching_chromedriver().compatible)
+            self.versions[Path(packaged)] = "158.0.8127.18"
+            self.assertEqual(self.bridge._ensure_matching_chromedriver().compatible, (packaged, "158.0.8127.18"))
+            override = self.fixture_driver("override", "158.0.8127.36")
+            os.environ["SE_CHROMEDRIVER"] = override
+            self.assertEqual(self.bridge._ensure_matching_chromedriver().compatible, (override, "158.0.8127.36"))
+        self.install.assert_called_once()
+
     def test_failed_download_uses_compatible_manager_cache(self):
         cached = self.fixture_driver("manager-cache", "158.0.8127.18")
         self.manager.return_value = self.manager_reply(cached)

@@ -22,6 +22,44 @@ def temp_data_dir(test):
 
 
 class RailWatchBridgeContractTests(unittest.TestCase):
+    @patch("railwatch_bridge.uses_system_keychain", return_value=False)
+    @patch("railwatch_preferences.uses_system_keychain", return_value=False)
+    def test_locked_notification_file_blocks_overwrite_then_merges_recovered_credentials(self, *_):
+        from pathlib import Path
+        from railwatch_bridge import RailWatchBridge
+
+        directory = temp_data_dir(self)
+        original = RailWatchBridge(directory)
+        self.addCleanup(original.notification_service.close)
+        original.save_preferences(notification_settings={
+            "email_enabled": True, "email_password": "existing", "event_channels": {"hit": ["email"]},
+        })
+        path = Path(directory, "notification_settings.json")
+        previous = path.read_bytes()
+        changes = {"sound_loop": False, "email_password": "", "event_channels": {"payment": []}}
+        with patch("railwatch_bridge.open", side_effect=PermissionError("file in use")):
+            bridge = RailWatchBridge(directory)
+            self.addCleanup(bridge.notification_service.close)
+            self.assertFalse(bridge.notification_service.settings["email_enabled"])
+            bridge.save_preferences(theme="light")
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "仍无法读取.*未覆盖"):
+                    bridge.save_preferences(theme="dark", notification_settings=changes)
+                self.assertEqual(path.read_bytes(), previous)
+                self.assertEqual(bridge.load_preferences()["theme"], "light")
+
+        saved = bridge.save_preferences(notification_settings=changes)["notification_settings"]
+        self.assertTrue(saved["email_password_configured"])
+        self.assertEqual(saved["email_password"], "")
+        restored = RailWatchBridge(directory)
+        self.addCleanup(restored.notification_service.close)
+        settings = restored.notification_service.settings
+        self.assertEqual(settings["email_password"], "existing")
+        self.assertTrue(settings["email_enabled"])
+        self.assertFalse(settings["sound_loop"])
+        self.assertEqual(settings["event_channels"]["hit"], ["email"])
+        self.assertEqual(settings["event_channels"]["payment"], [])
+
     @unittest.skipUnless(os.name == "nt", "DPAPI is available on Windows")
     def test_legacy_secret_migration_failure_preserves_settings_and_allows_startup(self):
         import pywintypes
@@ -1957,7 +1995,8 @@ class RailWatchBridgeContractTests(unittest.TestCase):
                 patch("railwatch_bridge.SELENIUM_AVAILABLE", True), \
                 patch("railwatch_bridge.detect_chrome_version", lambda: "152"), \
                 patch("railwatch_bridge.detect_chromedriver_version",
-                      side_effect=lambda path: "148.0.7778.178" if path == stale_path else "152.0.7977.65"), \
+                      side_effect=lambda path: "152.0.7977.65" if path == os.path.join(temp_dir, "chromedriver.exe")
+                      else "148.0.7778.178"), \
                 patch("railwatch_bridge.download_and_install_chromedriver", fake_install):
                 payload = bridge.check_environment()
 

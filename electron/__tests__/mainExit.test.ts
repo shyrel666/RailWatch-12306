@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { open, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, expect, test, vi } from "vitest";
@@ -16,7 +17,7 @@ const harness = vi.hoisted(() => ({
   webListeners: new Map<string, (...args: any[]) => void>(),
   sendRequest: undefined as undefined | ((request: any) => void),
   send: vi.fn(), reload: vi.fn(), rendererUrl: "",
-  loadFailure: undefined as Error | undefined, loadErrorDialog: vi.fn(), closeWindow: vi.fn(),
+  loadFailure: undefined as Error | undefined, loadErrorDialog: vi.fn(),
   installUpdate: vi.fn(), updateState: vi.fn(), discardDownload: vi.fn(),
   setApplicationMenu: vi.fn(), buildFromTemplate: vi.fn(), setAppUserModelId: vi.fn(),
   windowOptions: undefined as any, updaterOptions: undefined as any, autoUpdater: {} as Record<string, unknown>,
@@ -51,10 +52,10 @@ vi.mock("electron", () => ({
     handle: (name: string, listener: (...args: any[]) => any) => harness.ipcHandlers.set(name, listener) },
   BrowserWindow: class {
     constructor(options: unknown) { harness.windowOptions = options; }
-    webContents = { on: (name: string, listener: (...args: any[]) => void) => harness.webListeners.set(name, listener), setWindowOpenHandler: vi.fn(), send: harness.send };
+    webContents = { on: (name: string, listener: (...args: any[]) => void) => harness.webListeners.set(name, listener),
+      isLoading: () => false, setWindowOpenHandler: vi.fn(), send: harness.send };
     on = (name: string, listener: (...args: any[]) => void) => harness.windowListeners.set(name, listener);
     loadURL = (url: string) => { harness.rendererUrl = url; return harness.loadFailure ? Promise.reject(harness.loadFailure) : Promise.resolve(); }; hide = harness.hide; show = harness.show;
-    close = harness.closeWindow;
     reload = harness.reload;
     isDestroyed = () => false; isMinimized = () => false;
     isVisible = () => harness.visible;
@@ -92,6 +93,10 @@ vi.mock("electron", () => ({
   powerMonitor: { on: vi.fn() }, powerSaveBlocker: {}, shell: { openPath: harness.openPath },
   session: { defaultSession: { clearStorageData: harness.clearStorageData, clearCache: harness.clearCache } },
 }));
+vi.mock("node:fs/promises", async original => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return { ...fs, open: vi.fn(fs.open), rename: vi.fn(fs.rename) };
+});
 vi.mock("electron-updater", () => ({ autoUpdater: harness.autoUpdater }));
 vi.mock("../nsisUpdater", () => ({ RailWatchNsisUpdater: class {} }));
 vi.mock("../pythonRuntime", () => ({
@@ -278,9 +283,46 @@ test("trip backup export writes formatted UTF-8 only to the chosen JSON path", a
     }));
 
     harness.saveDialog.mockResolvedValueOnce({ canceled: false, filePath: selected });
+    writeFileSync(selected, "old backup");
     await expect(exportBundle(event, untrusted)).resolves.toEqual({ ok: true });
     expect(readFileSync(selected, "utf8")).toBe(JSON.stringify(bundle, null, 2) + String.fromCharCode(10));
+    expect(readdirSync(root)).toEqual(["备份.json"]);
     expect(existsSync(untrusted)).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.each(["write", "sync", "rename"])("trip backup preserves the original and cleans up after a failed %s", async failure => {
+  harness.ready!();
+  const root = mkdtempSync(path.join(os.tmpdir(), "railwatch-export-failure-"));
+  const selected = path.join(root, "备份.json");
+  try {
+    writeFileSync(selected, "original");
+    harness.saveDialog.mockResolvedValue({ canceled: false, filePath: selected });
+    harness.request.mockResolvedValue({ schema_version: 1 });
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(open).mockImplementationOnce(async (name, flags, mode) => {
+      expect(path.dirname(String(name))).toBe(root);
+      expect(name).not.toBe(selected);
+      const file = await fs.open(name, flags, mode);
+      if (failure === "write") {
+        vi.spyOn(file, "writeFile").mockImplementationOnce(async () => {
+          await file.write("partial");
+          throw new Error("disk full");
+        });
+      } else if (failure === "sync") {
+        vi.spyOn(file, "sync").mockRejectedValueOnce(new Error("disk full"));
+      }
+      return file;
+    });
+    if (failure === "rename") vi.mocked(rename).mockRejectedValueOnce(new Error("target locked"));
+    const exportBundle = harness.ipcHandlers.get("railwatch:export-trip-bundle")!;
+    await expect(exportBundle({ senderFrame: { url: harness.rendererUrl } })).rejects.toThrow(
+      failure === "rename" ? "target locked" : "disk full",
+    );
+    expect(readFileSync(selected, "utf8")).toBe("original");
+    expect(readdirSync(root)).toEqual(["备份.json"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -639,7 +681,85 @@ test("load failures reveal the startup window and show one error despite duplica
   expect(harness.show).toHaveBeenCalledOnce();
   expect(harness.loadErrorDialog).toHaveBeenCalledOnce();
   expect(harness.show.mock.invocationCallOrder[0]).toBeLessThan(harness.loadErrorDialog.mock.invocationCallOrder[0]);
-  expect(harness.closeWindow).toHaveBeenCalledOnce();
+  expect(harness.quit).toHaveBeenCalledOnce();
+});
+
+test("closing a failed page bypasses the tray and uses native busy confirmation before safe shutdown", async () => {
+  harness.request.mockImplementation(async command => {
+    if (command === "loadPreferences") return { close_to_tray: true };
+    if (command === "taskActivity") return { state: "busy", operation: "monitoring", unresolved_order: true };
+    return { ready: true };
+  });
+  harness.loadErrorDialog.mockResolvedValueOnce({ response: 1 }).mockResolvedValueOnce({ response: 0 });
+  harness.ready!();
+  const event = { senderFrame: { url: harness.rendererUrl } };
+  const draft = { revision: 9, config: { train_code: "G19" } };
+  harness.ipcListeners.get("railwatch:stage-draft")!(event, draft);
+  harness.webListeners.get("did-fail-load")!({}, -6, "missing page", harness.rendererUrl, true);
+  await new Promise(resolve => setImmediate(resolve));
+
+  expect(harness.loadErrorDialog).toHaveBeenLastCalledWith(expect.objectContaining({
+    title: "确认退出", message: expect.stringContaining("未完成订单"), buttons: ["退出", "取消"], defaultId: 1, cancelId: 1,
+  }));
+  expect(harness.confirmDialog).not.toHaveBeenCalled();
+  expect(harness.trayInstances).toHaveLength(0);
+  expect(harness.hide).not.toHaveBeenCalled();
+  expect(harness.request).toHaveBeenCalledWith("saveTripDraft", draft, { timeoutMs: 10000 });
+  expect(harness.request).toHaveBeenCalledWith("prepareShutdown", { purpose: "quit" }, { timeoutMs: 45000 });
+  expect(harness.stop).toHaveBeenCalledOnce();
+  expect(harness.quit).toHaveBeenCalledOnce();
+});
+
+test("a crashed renderer uses a native tray notice and resumes themed confirmations after recovery", async () => {
+  harness.ready!();
+  harness.webListeners.get("render-process-gone")!();
+  harness.request.mockResolvedValue({ close_to_tray: true, state: "busy" });
+  harness.loadErrorDialog.mockResolvedValue({ response: 0 });
+  harness.windowListeners.get("close")!({ preventDefault: vi.fn() });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(harness.loadErrorDialog).toHaveBeenCalledWith(expect.objectContaining({ type: "info", buttons: ["知道了"] }));
+  expect(harness.hide).toHaveBeenCalledOnce();
+  expect(harness.confirmDialog).not.toHaveBeenCalled();
+  expect(harness.reload).not.toHaveBeenCalled();
+
+  harness.ipcListeners.get("railwatch:confirm-ready")!({ senderFrame: { url: harness.rendererUrl } });
+  await exitAttempt();
+  expect(harness.confirmDialog).toHaveBeenCalledWith(expect.objectContaining({ title: "确认退出" }));
+  expect(harness.loadErrorDialog).toHaveBeenCalledOnce();
+});
+
+test("after a crash force exit needs explicit native consent and defaults to cancel", async () => {
+  harness.ready!();
+  harness.webListeners.get("render-process-gone")!();
+  harness.listeners.get("activate")!();
+  expect(harness.reload).toHaveBeenCalledOnce();
+  harness.request.mockRejectedValue(new Error("runtime unavailable"));
+  await exitAttempt();
+  expect(harness.loadErrorDialog).toHaveBeenCalledWith(expect.objectContaining({
+    title: "无法安全退出", buttons: ["强制退出", "取消"], defaultId: 1, cancelId: 1,
+  }));
+  expect(harness.quit).not.toHaveBeenCalled();
+  expect(harness.forceStop).not.toHaveBeenCalled();
+  harness.loadErrorDialog.mockResolvedValueOnce({ response: 0 });
+  await exitAttempt();
+  expect(harness.forceStop).toHaveBeenCalledOnce();
+  expect(harness.quit).toHaveBeenCalledOnce();
+  expect(harness.confirmDialog).not.toHaveBeenCalled();
+});
+
+test("a crash during exit confirmation continues the pending decision in a native dialog", async () => {
+  harness.ready!();
+  harness.ipcListeners.get("railwatch:confirm-ready")!({ senderFrame: { url: harness.rendererUrl } });
+  harness.request.mockResolvedValueOnce({ state: "busy", unresolved_order: true });
+  harness.confirmDialog.mockImplementationOnce(() => new Promise(resolve => {
+    harness.cancelConfirmations.mockImplementationOnce(() => resolve(false));
+  }));
+  await exitAttempt();
+  expect(harness.confirmDialog).toHaveBeenCalledOnce();
+  harness.webListeners.get("render-process-gone")!();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(harness.loadErrorDialog).toHaveBeenCalledWith(expect.objectContaining({ title: "确认退出" }));
+  expect(harness.quit).not.toHaveBeenCalled();
 });
 
 test("first close-to-tray explains the behavior through the themed info dialog", async () => {

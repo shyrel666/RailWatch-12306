@@ -120,7 +120,6 @@ function RailWatchAppContent({ appearance }: RailWatchAppContentProps) {
   }, [activePage]);
   const editRevision = useRailWatchStore(state => state.editRevision);
   const tripInitialized = useRailWatchStore(state => state.tripInitialized);
-  const savedConfig = useRailWatchStore(state => state.savedConfig);
   const draftRevisionBase = useRef(0);
   const draftWriteChain = useRef<Promise<void>>(Promise.resolve());
   const latestDraft = useRef<DraftSnapshot | null>(null);
@@ -400,6 +399,7 @@ function RailWatchAppContent({ appearance }: RailWatchAppContentProps) {
         payload = { ...payload, request_id: queryRequestId };
       }
       try {
+        const submittedRevision = railwatchStore.getState().editRevision;
         const result = await railwatchApi.command<
           T | ConfirmationRequest | { cancelled?: boolean }
         >(command, payload);
@@ -461,8 +461,7 @@ function RailWatchAppContent({ appearance }: RailWatchAppContentProps) {
           }
         }
         if (command === "saveConfig" && result) {
-          const saved = structuredClone((payload.config ?? railwatchStore.getState().config) as RailWatchConfig);
-          railwatchStore.getState().markConfigSaved(saved, Date.now() / 1000);
+          railwatchStore.getState().markConfigSaved(result as RailWatchConfig, Date.now() / 1000, submittedRevision);
           const snapshot = stageCurrentDraft();
           draftWriteChain.current = draftWriteChain.current.then(() => writeDraft(snapshot));
         }
@@ -631,11 +630,13 @@ function RailWatchAppContent({ appearance }: RailWatchAppContentProps) {
   useEffect(() => {
     if (!tripInitialized || editRevision === 0 || clearingDataRef.current) return;
     const snapshot = stageCurrentDraft();
-    const timer = window.setTimeout(() => {
+    const persist = () => {
       draftWriteChain.current = draftWriteChain.current.then(() => writeDraft(snapshot));
-    }, 650);
+    };
+    if (railwatchStore.getState().draftSaveState === "discarding") return persist();
+    const timer = window.setTimeout(persist, 650);
     return () => window.clearTimeout(timer);
-  }, [editRevision, tripInitialized, savedConfig, stageCurrentDraft, writeDraft]);
+  }, [editRevision, tripInitialized, stageCurrentDraft, writeDraft]);
 
   const content = useMemo(() => {
     if (activePage === "行程设置") {

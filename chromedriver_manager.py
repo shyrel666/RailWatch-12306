@@ -210,22 +210,20 @@ def _detect_chrome_windows() -> Optional[str]:
     try:
         import winreg
 
-        for hive, flag in [
-            (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
-            (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ | winreg.KEY_WOW64_32KEY),
-            (winreg.HKEY_CURRENT_USER, winreg.KEY_READ),
+        beacon = r"SOFTWARE\Google\Chrome\BLBeacon"
+        client = r"SOFTWARE\Google\Update\Clients\{8A69D345-D564-463c-AFF1-A69D9E530F96}"
+        for hive, subkey, name, view in [
+            (winreg.HKEY_LOCAL_MACHINE, beacon, "version", winreg.KEY_WOW64_64KEY),
+            (winreg.HKEY_LOCAL_MACHINE, beacon, "version", winreg.KEY_WOW64_32KEY),
+            (winreg.HKEY_CURRENT_USER, beacon, "version", 0),
+            (winreg.HKEY_LOCAL_MACHINE, client, "pv", winreg.KEY_WOW64_64KEY),
+            (winreg.HKEY_LOCAL_MACHINE, client, "pv", winreg.KEY_WOW64_32KEY),
         ]:
             try:
-                key = winreg.OpenKey(
-                    hive,
-                    r"SOFTWARE\Google\Chrome\BLBeacon",
-                    0,
-                    flag,
-                )
-                version, _ = winreg.QueryValueEx(key, "version")
-                winreg.CloseKey(key)
-                if version:
-                    return version.split(".")[0]
+                with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | view) as key:
+                    version, _ = winreg.QueryValueEx(key, name)
+                if isinstance(version, str) and version.split(".", 1)[0].isdigit():
+                    return version.split(".", 1)[0]
             except OSError:
                 pass
     except ImportError:
@@ -280,14 +278,14 @@ def detect_chromedriver_version(executable_path: str) -> Optional[str]:
 
 
 def _read_exe_version(path: str) -> Optional[str]:
-    """Infer Chrome version from its install directory name.
-
-    Chrome installs as: .../Application/<version>/chrome.exe
-    """
-    parent = os.path.dirname(path)
-    if re.match(r"^\d+\.\d+\.\d+\.\d+$", os.path.basename(parent)):
-        return os.path.basename(parent)
-    return None
+    """Chrome updates may leave several version directories beside chrome.exe."""
+    try:
+        with os.scandir(os.path.dirname(path)) as entries:
+            versions = (entry.name for entry in entries
+                        if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", entry.name) and entry.is_dir())
+            return max(versions, key=lambda version: tuple(map(int, version.split("."))), default=None)
+    except OSError:
+        return None
 
 
 def _read_macos_plist_version(binary_path: str) -> Optional[str]:

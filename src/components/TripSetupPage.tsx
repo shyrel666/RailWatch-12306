@@ -485,7 +485,9 @@ export function TripSetupPage({
         {draftRead.status === "available" ? <div className="trip-draft-recovery" role="group" aria-label="恢复行程草稿">
           <span>发现未保存的草稿 · <span className="mono">{formatSavedAt(draftRead.draft.saved_at)}</span></span>
           <Button size="small" type="primary" onClick={applyDraft}>恢复草稿</Button>
-          <Button size="small" type="text" onClick={dismissDraft}>使用已保存配置</Button>
+          <Button size="small" type="text" onClick={async () => {
+            if (!formalDirty || await confirm("使用已保存配置", "这会覆盖当前编辑并丢弃草稿。是否继续？")) dismissDraft();
+          }}>使用已保存配置</Button>
         </div> : null}
         {draftRead.status === "invalid" ? <div className="trip-draft-recovery" role="alert">{draftRead.warning}</div> : null}
 

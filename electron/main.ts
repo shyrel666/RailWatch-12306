@@ -10,7 +10,8 @@ import {
   usesTrayMenuOnly,
 } from "./appDataPaths";
 import { constants } from "node:fs";
-import { open, stat, writeFile } from "node:fs/promises";
+import { open, rename, stat, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { listExportDirectory, listExportRoots, validateLogExport } from "./exportDialog";
 import {
@@ -37,7 +38,7 @@ import {
 import { cleanupUrgentAlert, previewAlertSound, registerAlertIpcHandlers, showNoticeAlert, showUrgentAlert, stopAlertSoundPreview,
   stopUrgentAlertLoop, updateUrgentAlertSound, validateImportedAlertSound, type AlertPreferences } from "./alertManager";
 import { isAlertSoundTone, prepareSoundImport, storeImportedSound } from "./alertSoundFiles";
-import { ConfirmationBridge, type ConfirmationRequestPayload } from "./confirmationBridge";
+import { ConfirmationBridge, type ConfirmationPrompt, type ConfirmationRequestPayload } from "./confirmationBridge";
 import { RailWatchPythonRuntimeClient, RuntimeEvent } from "./pythonRuntime";
 import {
   createUpdateManager,
@@ -56,6 +57,7 @@ let installPending = false;
 let trayExplained = false;
 let closePending = false;
 let confirmationReady = false;
+let loadErrorShown = false;
 let rendererCrashed = false;
 const pendingDialogPresentation: ConfirmationRequestPayload[] = [];
 let runtimeContinuityUnknown = false;
@@ -254,9 +256,6 @@ function keepAwake(active: boolean) {
   if (!active && wakeLock !== null) { powerSaveBlocker.stop(wakeLock); wakeLock = null; }
 }
 
-// Confirmations are rendered by the themed renderer dialog instead of native
-// OS message boxes; the gate still lives here and only a renderer response
-// (or timeout) lets the command through.
 const confirmationBridge = new ConfirmationBridge({
   sendRequest: (request) => {
     if (!mainWindow || mainWindow.isDestroyed()) confirmationReady = false;
@@ -265,6 +264,26 @@ const confirmationBridge = new ConfirmationBridge({
     else pendingDialogPresentation.push(request);
   },
 });
+
+async function confirmWindowAction(prompt: ConfirmationPrompt): Promise<boolean> {
+  if (confirmationReady || !(loadErrorShown || rendererCrashed)) {
+    const accepted = await confirmationBridge.request(prompt);
+    // A crash also cancels a prompt that was already on screen.
+    if (accepted || confirmationReady || !rendererCrashed) return accepted;
+  }
+  const info = prompt.kind === "info";
+  const buttons = [prompt.okText ?? "确认"];
+  if (!info) buttons.push(prompt.cancelText ?? "取消");
+  try {
+    const { response } = await dialog.showMessageBox({
+      type: info ? "info" : "warning", title: prompt.title, message: prompt.message,
+      buttons, defaultId: info ? 0 : 1, cancelId: info ? 0 : 1,
+    });
+    return response === 0;
+  } catch {
+    return false;
+  }
+}
 
 function isTrustedSender(frameUrl: string | null | undefined): boolean {
   return Boolean(frameUrl && allowedRendererUrl && isTrustedRailWatchUrl(frameUrl, allowedRendererUrl));
@@ -292,7 +311,7 @@ function sendToRenderer(channel: string, payload: unknown): void {
 
 function showWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) { createWindow(); return; }
-  if (rendererCrashed) { rendererCrashed = false; mainWindow.reload(); }
+  if (rendererCrashed && !mainWindow.webContents.isLoading()) mainWindow.reload();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
@@ -362,7 +381,7 @@ async function requestExit(): Promise<void> {
     const activity = await pythonRuntime.request<{ state: string; operation: string | null; unresolved_order: boolean }>("taskActivity", {}, { timeoutMs: 5000 });
     const details = [runtimeContinuityUnknown ? "运行时曾中断，先前任务的最终状态无法确认；请在官方页面核对。" : "", activity.state === "busy" ? `当前操作：${activity.operation || "运行中"}；退出将请求停止并等待收尾。` : "", activity.unresolved_order ? "未完成订单会保留在本地；退出不会取消12306官方订单。" : ""].filter(Boolean);
     if (details.length) {
-      const accepted = await confirmationBridge.request({
+      const accepted = await confirmWindowAction({
         title: "确认退出",
         message: `${details.join("\n")}\n\n请在官方页面继续核对和支付。`,
         okText: "退出", cancelText: "取消", danger: true,
@@ -377,7 +396,7 @@ async function requestExit(): Promise<void> {
     await finishExit();
   } catch (error) {
     if (quitAllowed) return;
-    const accepted = await confirmationBridge.request({
+    const accepted = await confirmWindowAction({
       title: "无法安全退出",
       message: `退出未完成：${error instanceof Error ? error.message : String(error)}\n\n强制退出将终止本应用运行时，任务最终状态无法确认，尚未保存的草稿可能丢失。已保存的订单记录会保留，退出不会取消官方订单；请在官方页面核对和支付。若受控浏览器仍然打开，请手动关闭。`,
       okText: "强制退出", cancelText: "取消", danger: true,
@@ -399,7 +418,7 @@ async function handleWindowClose(event: Electron.Event): Promise<void> {
       if (preferences.close_to_tray && ensureTray()) {
         if (!trayExplained) {
           const notice = trayCloseNotice(process.platform);
-          const acknowledged = await confirmationBridge.request({
+          const acknowledged = await confirmWindowAction({
             title: notice.title,
             message: notice.message,
             kind: "info", okText: "知道了",
@@ -460,6 +479,7 @@ function initializeAutoUpdater(): void {
 }
 
 function createWindow(): void {
+  loadErrorShown = false;
   rendererCrashed = false;
   if (process.platform === "win32") app.setAppUserModelId("org.railwatch.railwatch12306");
   if (process.platform === "darwin") {
@@ -562,10 +582,12 @@ function createWindow(): void {
     window.show();
   });
   const rendererUrl = allowedRendererUrl;
-  let loadErrorShown = false;
   const showLoadError = (error: unknown) => {
     if (window.isDestroyed() || loadErrorShown || (error as { errno?: number })?.errno === -3) return;
     loadErrorShown = true;
+    confirmationReady = false;
+    pendingDialogPresentation.length = 0;
+    confirmationBridge.cancelAll();
     completeSplashTransition();
     window.show();
     void dialog.showMessageBox({ type: "error", title: "页面加载失败", message: "RailWatch 页面未能加载。",
@@ -574,8 +596,8 @@ function createWindow(): void {
     }).then(({ response }) => {
       if (window.isDestroyed()) return;
       if (response === 0) { loadErrorShown = false; load(); }
-      else window.close();
-    }).catch(() => { loadErrorShown = false; });
+      else void requestExit();
+    }).catch(() => { /* Keep native exit prompts available while the page is unavailable. */ });
   };
   const load = () => { void window.loadURL(rendererUrl).catch(showLoadError); };
   window.webContents.on("did-fail-load", (_event, code, description, _url, isMainFrame) => {
@@ -687,6 +709,8 @@ ipcMain.on("railwatch:splash-finished", (event) => {
 
 ipcMain.on("railwatch:confirm-ready", (event) => {
   if (!isTrustedSender(event.senderFrame?.url)) return;
+  loadErrorShown = false;
+  rendererCrashed = false;
   confirmationReady = true;
   for (const request of pendingDialogPresentation.splice(0)) {
     if (confirmationBridge.isPending(request.id)) sendToRenderer("railwatch:confirm-request", request);
@@ -875,6 +899,23 @@ function assertJsonBackupPath(filePath: string): void {
   }
 }
 
+async function writeTripBundle(filePath: string, bundle: Record<string, unknown>): Promise<void> {
+  const temporary = path.join(path.dirname(filePath), `.railwatch-${randomUUID()}.tmp`);
+  const file = await open(temporary, "wx", 0o600);
+  try {
+    try {
+      await file.writeFile(JSON.stringify(bundle, null, 2) + "\n", "utf8");
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(temporary, filePath);
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function readTripBundle(filePath: string): Promise<Record<string, unknown>> {
   assertJsonBackupPath(filePath);
   const invalidFile = "备份须为大小不超过 1 MB 的 JSON 文件。";
@@ -937,7 +978,7 @@ ipcMain.handle("railwatch:export-trip-bundle", async (event) => {
   });
   if (canceled || !filePath || quitAllowed || installPending || window.isDestroyed()) return { cancelled: true };
   assertJsonBackupPath(filePath);
-  await writeFile(filePath, JSON.stringify(bundle, null, 2) + "\n", "utf8");
+  await writeTripBundle(filePath, bundle);
   return { ok: true };
 });
 

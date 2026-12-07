@@ -832,6 +832,21 @@ describe("TripSetupPage", () => {
     expect(vi.mocked(runCommand).mock.calls.some(([command]) => command === "startMonitor")).toBe(false);
   });
 
+  test("using the saved trip asks before replacing edits made since the recovery prompt appeared", async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    railwatchStore.getState().initializeTrip(defaultConfig, 1, { status: "available", warning: null,
+      draft: { schema_version: 1, revision: 4, saved_at: 2, config: { train_code: "G19" } } });
+    railwatchStore.getState().setConfig({ train_code: "G23" });
+    render(<TripSetupPage busy={null} confirm={confirm} runCommand={async () => undefined} />);
+    const button = screen.getByRole("button", { name: "使用已保存配置" });
+    await userEvent.click(button);
+    expect(railwatchStore.getState().config.train_code).toBe("G23");
+    expect(railwatchStore.getState().draftRead.status).toBe("available");
+    await userEvent.click(button);
+    expect(railwatchStore.getState().config).toEqual(defaultConfig);
+    expect(railwatchStore.getState().draftRead.status).toBe("missing");
+  });
+
   test("groups all preferences without dashboard workflow", async () => {
     const confirm = vi.fn(async () => false) as ConfirmDialog;
     const runCommand = vi.fn(async () => undefined) as CommandRunner;

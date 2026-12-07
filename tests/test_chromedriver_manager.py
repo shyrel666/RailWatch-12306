@@ -42,6 +42,42 @@ def _stream_fixture(fetch):
 
 
 class ChromeDriverManagerTests(unittest.TestCase):
+    def test_windows_machine_chrome_update_version_in_either_registry_view(self):
+        registry = Mock(HKEY_LOCAL_MACHINE=1, HKEY_CURRENT_USER=2, KEY_READ=4,
+                        KEY_WOW64_64KEY=8, KEY_WOW64_32KEY=16)
+        client = r"SOFTWARE\Google\Update\Clients\{8A69D345-D564-463c-AFF1-A69D9E530F96}"
+        for view in (registry.KEY_WOW64_64KEY, registry.KEY_WOW64_32KEY):
+            with self.subTest(view=view), patch.dict("sys.modules", winreg=registry):
+                key = MagicMock()
+
+                def open_key(hive, path, reserved, access):
+                    if (hive, path, access) == (registry.HKEY_LOCAL_MACHINE, client, registry.KEY_READ | view):
+                        return key
+                    raise FileNotFoundError(path)
+
+                registry.OpenKey.side_effect = open_key
+                registry.QueryValueEx.return_value = ("158.0.8127.18", 1)
+                with patch.object(cm.os.path, "isfile", return_value=False):
+                    self.assertEqual(cm._detect_chrome_windows(), "158")
+                registry.QueryValueEx.assert_called_with(key.__enter__.return_value, "pv")
+
+    def test_windows_application_fallback_uses_highest_numeric_version_directory(self):
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, PROGRAMFILES=root), \
+                patch.dict("sys.modules", winreg=None):
+            app = Path(root, "Google", "Chrome", "Application")
+            app.mkdir(parents=True)
+            exe = app / "chrome.exe"
+            exe.touch()
+            (app / "200.0.1.2").touch()
+            (app / "199.0.1.2.old").mkdir()
+            self.assertIsNone(cm._read_exe_version(str(exe)))
+            for version in ("99.0.1.2", "100.0.1.9", "100.0.1.10"):
+                (app / version).mkdir()
+            self.assertEqual(cm._read_exe_version(str(exe)), "100.0.1.10")
+            self.assertEqual(cm._detect_chrome_windows(), "100")
+
     def _http_404(self, url: str) -> HTTPError:
         return self.enterContext(HTTPError(url, 404, "Not Found", hdrs=None, fp=None))
 

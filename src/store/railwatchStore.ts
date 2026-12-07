@@ -155,13 +155,13 @@ export type RailWatchStore = {
   pendingTripEdits: Partial<RailWatchConfig>;
   editRevision: number;
   draftRevision: number;
-  draftSaveState: "idle" | "editing" | "saving" | "saved" | "error";
+  draftSaveState: "idle" | "editing" | "discarding" | "saving" | "saved" | "error";
   draftSavedAt: number | null;
   draftError: string | null;
   initializeTrip: (config: RailWatchConfig, savedAt: number | null, draft: TripDraftReadResult) => void;
   applyDraft: () => void;
   dismissDraft: () => void;
-  markConfigSaved: (config: RailWatchConfig, at: number) => void;
+  markConfigSaved: (config: RailWatchConfig, at: number, submittedRevision?: number) => void;
   markConfigSaveError: (reason: string) => void;
   markDraftSaving: (editRevision: number) => void;
   markDraftSaved: (editRevision: number, revision: number, at: number) => void;
@@ -317,8 +317,19 @@ export function createRailWatchStore() {
       get().setConfig({ ...draft.draft.config });
       set({ activeTripPresetId: null, draftRead: { status: "missing", draft: null, warning: null } });
     },
-    dismissDraft: () => set({ draftRead: { status: "missing", draft: null, warning: null } }),
-    markConfigSaved: (config, at) => set({ savedConfig: { ...config }, savedAt: at, configSaveError: null }),
+    dismissDraft: () => {
+      const { savedConfig, editRevision, draftRead } = get();
+      if (!savedConfig || draftRead.status !== "available") return;
+      get().setConfig(savedConfig);
+      // Even an unchanged form needs a newer disk and exit snapshot.
+      set({ config: { ...savedConfig }, activeTripPresetId: null, editRevision: editRevision + 1,
+        draftSaveState: "discarding", draftRead: { status: "missing", draft: null, warning: null } });
+    },
+    markConfigSaved: (config, at, submittedRevision) => set(state => ({
+      savedConfig: { ...config }, savedAt: at, configSaveError: null,
+      ...(state.editRevision === submittedRevision ? { config: { ...config } } : {}),
+      ...(submittedRevision !== undefined ? { draftRead: { status: "missing" as const, draft: null, warning: null } } : {}),
+    })),
     markConfigSaveError: (reason) => set({ configSaveError: reason }),
     markDraftSaving: (revision) => {
       if (revision === get().editRevision) set({ draftSaveState: "saving", draftError: null });

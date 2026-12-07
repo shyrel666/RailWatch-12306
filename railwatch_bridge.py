@@ -381,11 +381,13 @@ class RailWatchBridge:
         self._keychain_written: Optional[Dict[str, str]] = None
         self._keychain_generation = 0
         self._keychain_read_failed = False
+        self._notification_read_failed = False
         self.query_results: List[dict] = []
         self._station_resolver = None
         self._station_resolver_lock = threading.Lock()
         self.config_manager = ConfigManager(self.data_dir) if CORE_AVAILABLE and ConfigManager else None
-        self.chromedriver_path = CHROMEDRIVER_PATH
+        local_driver = os.path.join(self.data_dir, CHROMEDRIVER_NAME)
+        self.chromedriver_path = local_driver if os.path.isfile(local_driver) else PACKAGED_CHROMEDRIVER_PATH
         self._chromedriver_repair_error: tuple[str, str] | None = None
         self._runtime_cache_lock = threading.Lock()
         self._chrome_version_cache: Optional[tuple[float, str]] = None
@@ -1091,13 +1093,17 @@ class RailWatchBridge:
             return None
 
         paths = dict.fromkeys(os.path.abspath(path) for path in (
-            os.environ.get("SE_CHROMEDRIVER"), self.chromedriver_path,
+            os.environ.get("SE_CHROMEDRIVER"), os.path.join(self.data_dir, CHROMEDRIVER_NAME),
+            PACKAGED_CHROMEDRIVER_PATH, self.chromedriver_path,
         ) if path)
         rejected = {}
         for path in paths:
             version = detect_chromedriver_version(path) if os.path.isfile(path) else None
             if version and version.split(".", 1)[0] == chrome_major:
-                self._chromedriver_repair_error = None
+                if path != self.chromedriver_path:
+                    self._record_driver_path(path, chrome_major)
+                else:
+                    self._chromedriver_repair_error = None
                 return _ChromeDriverPreparation(chrome_major, (path, version))
             rejected[path] = version
 
@@ -2068,6 +2074,7 @@ class RailWatchBridge:
             self.order_journal = journal
             self.train_schedules = TrainSchedules(self.data_dir)
             self.notification_service = NotificationService(log_callback=self.log)
+            self._notification_read_failed = False
             self.config_manager = ConfigManager(self.data_dir) if CORE_AVAILABLE and ConfigManager else None
         keychain_warning = self._clear_keychain_secrets()
         self._task = None
@@ -2159,6 +2166,11 @@ class RailWatchBridge:
         # section, not just os.replace. Concurrent partial updates then compose.
         with self._settings_lock:
             if notification_settings:
+                if self._notification_read_failed:
+                    recovered = self._load_notification_settings(retry=True)
+                    self.notification_service.update_settings(recovered)
+                    self._notification_read_failed = False
+                    self._start_keychain_preload()
                 if self._keychain_pending or self._keychain_migration:
                     raise RuntimeError(KEYCHAIN_BUSY_MESSAGE)
                 incoming = validate_notification_patch(notification_settings)
@@ -2251,15 +2263,19 @@ class RailWatchBridge:
                 except OSError:
                     pass  # Still open for playback or already gone; the next save retries.
 
-    def _load_notification_settings(self) -> dict:
+    def _load_notification_settings(self, *, retry: bool = False) -> dict:
         path = self._notification_settings_path()
-        if not os.path.exists(path):
-            return merge_notification_settings()
         try:
             with self._settings_lock:
-                with open(path, "r", encoding="utf-8") as handle:
-                    payload = json.load(handle)
-                payload = payload if isinstance(payload, dict) else {}
+                try:
+                    with open(path, "r", encoding="utf-8") as handle:
+                        payload = json.load(handle)
+                except FileNotFoundError:
+                    if retry:
+                        raise
+                    return merge_notification_settings()
+                if not isinstance(payload, dict):
+                    raise ValueError("通知设置文件格式无效。")
                 if self._secret_store is not None:
                     return self._load_keychain_backed_settings(payload)
                 legacy_plaintext = os.name == "nt" and any(
@@ -2269,10 +2285,13 @@ class RailWatchBridge:
                 for field in NOTIFICATION_SECRET_FIELDS:
                     payload[field] = unprotect_local_secret(payload.get(field, ""), field)
                 settings = merge_notification_settings(payload)
-                if legacy_plaintext:
+                if legacy_plaintext and not retry:
                     self._save_notification_settings(settings)
                 return settings
-        except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._notification_read_failed = True
+            if retry:
+                raise RuntimeError("通知设置文件仍无法读取，未覆盖原文件。请检查文件占用、权限或内容后重试。") from exc
             self.log(f"通知设置无法读取，已禁用外部通知通道: {exc}", "WARN")
             return merge_notification_settings()
 
