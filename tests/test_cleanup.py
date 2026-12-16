@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -215,18 +216,28 @@ function Stop-Process {
 
     def test_runtime_prevents_writes_during_clear_and_clear_during_other_commands(self):
         from railwatch_runtime import RailWatchRuntime
-        runtime = RailWatchRuntime(bridge=Mock(), writer=lambda _: None)
-        self.addCleanup(runtime._executor.shutdown)
-        with runtime._command_slot("clearLocalData"):
-            with self.assertRaisesRegex(RuntimeError, "正在清除"):
-                with runtime._command_slot("saveTripDraft"):
-                    self.fail("must not write")
-        with runtime._command_slot("saveTripDraft"):
-            with self.assertRaisesRegex(RuntimeError, "其他操作尚未结束"):
-                with runtime._command_slot("clearLocalData"):
-                    self.fail("must not clear")
-        with runtime._command_slot("clearLocalData"):
-            pass
+        responses = []
+        runtime = RailWatchRuntime(bridge=Mock(), writer=responses.append)
+        self.addCleanup(runtime.shutdown)
+
+        def send(name):
+            return runtime.handle_line(json.dumps({"id": name, "command": name}))
+
+        for first, other, reason in (("clearLocalData", "saveTripDraft", "正在清除"),
+                                     ("saveTripDraft", "clearLocalData", "其他操作尚未结束")):
+            release = threading.Event()
+            with patch.object(runtime, "_dispatch", side_effect=lambda *args: release.wait(5)) as dispatch:
+                try:
+                    pending = send(first)
+                    send(other).result(timeout=2)
+                    self.assertIn(reason, responses[-1]["error"]["message"])
+                finally:
+                    release.set()
+                pending.result(timeout=2)
+                dispatch.assert_called_once()
+                self.assertTrue(responses[-1]["ok"])
+        send("clearLocalData").result(timeout=2)
+        self.assertTrue(responses[-1]["ok"])
 
     def test_reset_directory_preserves_locked_electron_subdir_and_clears_siblings(self):
         with tempfile.TemporaryDirectory() as tmp:

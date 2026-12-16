@@ -12,6 +12,7 @@ import {
 import { constants } from "node:fs";
 import { open, rename, stat, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import { listExportDirectory, listExportRoots, validateLogExport } from "./exportDialog";
 import {
@@ -226,16 +227,65 @@ let allowedRendererUrl = "";
 let wakeLock: number | null = null;
 let stagedDraft: { config: Record<string, unknown>; revision: number } | null = null;
 let draftGeneration = 0;
+let draftDirty = false;
+let windowGeneration = 0;
+let runtimeGeneration = 0;
+let monitorGeneration = 0;
+let rehearsalGeneration = 0;
+let recoveryUnknown = false;
+let clearingData = false;
+const pendingWrites = new Set<Promise<unknown>>();
 
-async function flushStagedDraft(): Promise<void> {
-  if (!stagedDraft) return;
+function acceptingWork() {
+  return !quitAllowed && !exitPending && !installPending && !clearingData && !recoveryUnknown;
+}
+
+function stopCommand(command: "stopMonitor" | "cancelRehearsal") {
+  if (command === "stopMonitor") monitorGeneration++;
+  else rehearsalGeneration++;
+  return pythonRuntime.request(command);
+}
+
+async function trackWrite<T>(write: Promise<T>): Promise<T> {
+  pendingWrites.add(write);
+  try { return await write; }
+  finally { pendingWrites.delete(write); }
+}
+
+function sameDraft(value: Record<string, unknown>): boolean {
+  return !!stagedDraft && stagedDraft.revision === value.revision
+    && isDeepStrictEqual(stagedDraft.config, value.config);
+}
+
+async function flushStagedDraft(timeoutMs = 10000): Promise<void> {
+  if (!stagedDraft || !draftDirty) return;
   const draft = stagedDraft;
+  const deadline = performance.now() + timeoutMs;
   try {
-    await pythonRuntime.request("saveTripDraft", draft, { timeoutMs: 10000 });
+    await trackWrite(pythonRuntime.request("saveTripDraft", draft, { timeoutMs }));
   } catch (error) {
     if (!(error instanceof Error && error.message.includes("草稿修订号已过期"))) throw error;
+    // A concurrent debounce may have saved this exact draft. A revision alone
+    // does not prove that the staged content made it to disk.
+    const state = await pythonRuntime.request<{ draft?: { draft?: Record<string, unknown> } }>(
+      "loadTripState", {}, { timeoutMs: remaining(deadline) });
+    const saved = state.draft?.draft;
+    if (!saved || draft !== stagedDraft || !sameDraft(saved)) throw error;
+  }
+  if (draft === stagedDraft) draftDirty = false;
+}
+
+async function resaveAfterCancellation(): Promise<void> {
+  // Debounced renderer writes are suspended until recovery finishes. Edits
+  // received during this write supersede its snapshot, even on the last retry.
+  const deadline = performance.now() + 10000;
+  const generation = runtimeGeneration;
+  while (draftDirty && stagedDraft && !clearingData && !recoveryUnknown) {
+    if (generation !== runtimeGeneration) throw new Error("运行时中断，最新草稿尚未保存。");
+    await flushStagedDraft(remaining(deadline));
   }
 }
+
 let userDataConfigured = false;
 if (typeof app.getPath === "function" && typeof app.setPath === "function") {
   configureUnifiedUserData(app as Parameters<typeof configureUnifiedUserData>[0], {
@@ -323,7 +373,7 @@ function updateTray(): void {
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: `状态：${lastStatus}`, enabled: false },
     { label: "显示窗口", click: showWindow },
-    { label: "停止监控", click: () => { void pythonRuntime.request("stopMonitor").catch(() => undefined); } },
+    { label: "停止监控", click: () => { if (!quitAllowed) void stopCommand("stopMonitor").catch(() => undefined); } },
     { type: "separator" },
     { label: "退出", click: () => { void requestExit(); } },
   ]));
@@ -374,9 +424,94 @@ async function finishExit(force = false): Promise<void> {
   }
 }
 
+function remaining(deadline: number): number {
+  const ms = Math.ceil(deadline - performance.now());
+  if (ms <= 0) throw new Error("退出或更新准备超时。");
+  return ms;
+}
+
+async function within<T>(deadline: number, work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const timeout = remaining(deadline);
+    return await Promise.race([work, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("等待保存或安装确认超时。")), timeout);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+type Preparation = { id: string; current: () => boolean };
+
+async function prepareAndExit(purpose: "install" | "quit", deadline: number) {
+  const generation = runtimeGeneration;
+  const window = windowGeneration;
+  const installing = purpose === "install";
+  let preparation: Preparation | undefined;
+  let launchPending = false;
+  let frozen: BrowserWindow | null = null;
+  const check = (draft: typeof stagedDraft) => {
+    remaining(deadline);
+    if (generation !== runtimeGeneration || (preparation && !preparation.current())
+        || (installing && runtimeContinuityUnknown)) throw new Error("运行时已中断，无法确认任务状态。");
+    if (window !== windowGeneration || draft !== stagedDraft || draftDirty) {
+      throw new Error("窗口或行程草稿发生变化，请重试。");
+    }
+  };
+  try {
+    if (clearingData || recoveryUnknown) throw new Error("后台清理或恢复尚未完成。");
+    if (pendingWrites.size) await within(deadline, Promise.all([...pendingWrites]));
+    const draft = stagedDraft;
+    await flushStagedDraft(Math.min(10000, remaining(deadline)));
+    check(draft);
+    const timeoutMs = remaining(deadline);
+    const result = await pythonRuntime.request<{ ready: boolean; reason?: string; prepareRequestId?: string }>(
+      "prepareShutdown", { purpose, timeoutMs }, {
+        timeoutMs, onRequest: (id, current) => { preparation = { id, current }; },
+      });
+    check(draft);
+    if (result.ready !== true) throw new Error(result.reason || "准备未完成。");
+    if (!preparation || result.prepareRequestId !== preparation.id) throw new Error("无法确认本轮退出准备。");
+    if (installing) {
+      if (!updateManager || updateManager.getState().phase !== "downloaded") throw new Error("更新已不可用。");
+      frozen = mainWindow;
+      frozen?.setEnabled(false);
+      check(draft);
+      launchPending = true;
+      const launched = await within(deadline, updateManager.installUpdate());
+      launchPending = false;
+      if (!launched) throw new Error(updateManager.getState().error || "安装程序未能启动，请稍后重试。");
+      check(draft);
+    }
+    await finishExit();
+  } catch (error) {
+    if (quitAllowed) throw error;
+    if (frozen && !frozen.isDestroyed()) frozen.setEnabled(true);
+    const message = error instanceof Error ? error.message : String(error);
+    if (launchPending) runtimeContinuityUnknown = true;
+    try {
+      if (generation !== runtimeGeneration || recoveryUnknown) throw new Error();
+      if (preparation) {
+        if (!preparation.current()) throw new Error();
+        const ack = await pythonRuntime.request<{ resumed: boolean; prepareRequestId: string }>(
+          "cancelShutdown", { prepareRequestId: preparation.id }, { timeoutMs: 5000 });
+        if (!preparation.current() || generation !== runtimeGeneration
+            || ack.resumed !== true || ack.prepareRequestId !== preparation.id) throw new Error();
+      }
+    } catch {
+      recoveryUnknown = true;
+      throw new Error(`${message} 后台未能恢复可用状态，请保留未保存的草稿并重启应用。`);
+    }
+    try { await resaveAfterCancellation(); }
+    catch { throw new Error(`${message} 最新草稿尚未保存，请重试。`); }
+    throw error;
+  }
+}
+
 async function requestExit(): Promise<void> {
   if (quitAllowed || exitPending || installPending) return;
   exitPending = true;
+  windowGeneration++;
+  const deadline = performance.now() + 45000;
   try {
     const activity = await pythonRuntime.request<{ state: string; operation: string | null; unresolved_order: boolean }>("taskActivity", {}, { timeoutMs: 5000 });
     const details = [runtimeContinuityUnknown ? "运行时曾中断，先前任务的最终状态无法确认；请在官方页面核对。" : "", activity.state === "busy" ? `当前操作：${activity.operation || "运行中"}；退出将请求停止并等待收尾。` : "", activity.unresolved_order ? "未完成订单会保留在本地；退出不会取消12306官方订单。" : ""].filter(Boolean);
@@ -386,14 +521,12 @@ async function requestExit(): Promise<void> {
         message: `${details.join("\n")}\n\n请在官方页面继续核对和支付。`,
         okText: "退出", cancelText: "取消", danger: true,
       });
-      if (!accepted) return;
+      if (!accepted) {
+        await resaveAfterCancellation();
+        return;
+      }
     }
-    await flushStagedDraft();
-    const result = await pythonRuntime.request<{ ready: boolean; reason?: string }>("prepareShutdown", { purpose: "quit" }, { timeoutMs: 45000 });
-    if (!result.ready) {
-      throw new Error(result.reason || "退出准备未完成。");
-    }
-    await finishExit();
+    await prepareAndExit("quit", deadline);
   } catch (error) {
     if (quitAllowed) return;
     const accepted = await confirmWindowAction({
@@ -412,6 +545,7 @@ async function handleWindowClose(event: Electron.Event): Promise<void> {
   event.preventDefault();
   if (exitPending || closePending || installPending) return;
   closePending = true;
+  windowGeneration++;
   try {
     try {
       const preferences = await pythonRuntime.request<{ close_to_tray?: boolean }>("loadPreferences", {}, { timeoutMs: 5000 });
@@ -536,6 +670,7 @@ function createWindow(): void {
   mainWindow.on("maximize", handleWindowMoveOrResize);
   mainWindow.on("unmaximize", handleWindowMoveOrResize);
   mainWindow.on("closed", () => {
+    windowGeneration++;
     clearSplashBackgroundTimer();
     mainWindow = null;
     confirmationReady = false;
@@ -543,12 +678,14 @@ function createWindow(): void {
     confirmationBridge.cancelAll();
   });
   mainWindow.webContents.on("render-process-gone", () => {
+    windowGeneration++;
     rendererCrashed = true;
     confirmationReady = false;
     pendingDialogPresentation.length = 0;
     confirmationBridge.cancelAll();
   });
   mainWindow.webContents.on("did-start-loading", () => {
+    windowGeneration++;
     if (confirmationReady) {
       confirmationBridge.cancelAll();
       pendingDialogPresentation.length = 0;
@@ -585,6 +722,7 @@ function createWindow(): void {
   const showLoadError = (error: unknown) => {
     if (window.isDestroyed() || loadErrorShown || (error as { errno?: number })?.errno === -3) return;
     loadErrorShown = true;
+    windowGeneration++;
     confirmationReady = false;
     pendingDialogPresentation.length = 0;
     confirmationBridge.cancelAll();
@@ -652,6 +790,8 @@ function createWindow(): void {
     sendToRenderer("railwatch:event", { type: "event", event: "runtimeUnavailable", payload: { message: error.message } });
   });
   pythonRuntime.on("exit", () => {
+    runtimeGeneration++;
+    windowGeneration++;
     if (!quitAllowed) runtimeContinuityUnknown = true;
     keepAwake(false);
     sendToRenderer("railwatch:event", {
@@ -687,13 +827,21 @@ app.on("window-all-closed", () => {
 });
 
 ipcMain.on("railwatch:stage-draft", (event, draft: unknown) => {
-  if (!isTrustedSender(event.senderFrame?.url)) return;
-  if (draft === null) { if (stagedDraft) draftGeneration++; stagedDraft = null; return; }
+  if (!isTrustedSender(event.senderFrame?.url) || quitAllowed || clearingData) return;
+  if (draft === null) {
+    if (!acceptingWork()) return;
+    if (stagedDraft) draftGeneration++;
+    stagedDraft = null;
+    draftDirty = false;
+    return;
+  }
   if (!isRecord(draft) || !isRecord(draft.config) || typeof draft.revision !== "number" ||
       !Number.isSafeInteger(draft.revision) || draft.revision < 1) return;
   if (!stagedDraft || draft.revision >= stagedDraft.revision) {
-    if (JSON.stringify(stagedDraft?.config) !== JSON.stringify(draft.config)) draftGeneration++;
+    if (sameDraft(draft)) return;
+    if (!isDeepStrictEqual(stagedDraft?.config, draft.config)) draftGeneration++;
     stagedDraft = { config: draft.config, revision: draft.revision };
+    draftDirty = true;
   }
 });
 
@@ -728,10 +876,11 @@ ipcMain.on("railwatch:confirm-response", (event, payload: unknown) => {
 ipcMain.handle("railwatch:command", async (event, command: string, payload: Record<string, unknown> = {}) => {
   assertTrustedSender(event.senderFrame?.url);
   if (quitAllowed) throw new Error("应用正在退出。");
-  if (installPending) throw new Error("正在启动更新安装程序，请稍候。");
   if (!isRailWatchCommand(command)) {
     throw new Error(`Unsupported RailWatch command: ${command}`);
   }
+  if (command === "stopMonitor" || command === "cancelRehearsal") return stopCommand(command);
+  if (!acceptingWork() && command !== "taskActivity") throw new Error("正在退出、安装更新或等待后台恢复。");
   if (command === "exportTripBundle" || command === "importTripBundle") {
     throw new Error("请通过备份文件对话框操作。");
   }
@@ -744,21 +893,32 @@ ipcMain.handle("railwatch:command", async (event, command: string, payload: Reco
     throw new Error("Export path was not granted by the save dialog.");
   }
   const confirmationGeneration = draftGeneration;
+  const generation = windowGeneration;
+  const monitor = monitorGeneration;
+  const rehearsal = rehearsalGeneration;
+  const beijingDay = () => Math.floor((Date.now() + 8 * 3600000) / 86400000);
+  const today = beijingDay();
+  const valid = () => {
+    if (generation !== windowGeneration || (!acceptingWork() && command !== "taskActivity")) return false;
+    if (command === "rehearse" && rehearsal !== rehearsalGeneration) return false;
+    if ((command === "startMonitor" || command === "continueOrder") && monitor !== monitorGeneration) return false;
+    if (command === "startMonitor" || command === "rehearse") {
+      if (closePending) return false;
+      if (confirmationGeneration !== draftGeneration || today !== beijingDay()) {
+        throw new Error("确认期间行程配置发生变化或日期发生变化，请重新核对后启动。");
+      }
+    }
+    return true;
+  };
   if (command === "startMonitor" && !runtimePreferencesLoaded) {
     await loadInitialRuntimePreferences();
-    if (quitAllowed) throw new Error("应用正在退出。");
-    if (installPending) throw new Error("正在启动更新安装程序，请稍候。");
+    if (!valid()) return { cancelled: true };
   }
   const confirmation = getCommandConfirmation(command, normalizedPayload, { maintenanceSleep });
   const requestPayload = { ...normalizedPayload };
   if (confirmation) {
     const accepted = await confirmationBridge.request(confirmation);
-    if (!accepted) {
-      return { cancelled: true };
-    }
-    if (command === "startMonitor" && confirmationGeneration !== draftGeneration) {
-      throw new Error("确认期间行程配置发生变化，请重新核对后启动。");
-    }
+    if (!accepted || !valid()) return { cancelled: true };
     requestPayload.confirmed = true;
   }
   consumeExportPathGrant(command, requestPayload, grantedExportPaths);
@@ -766,11 +926,30 @@ ipcMain.handle("railwatch:command", async (event, command: string, payload: Reco
   // any newer main-process snapshot first, including edits staged just before
   // a renderer crash, so the new session cannot reuse an older revision.
   if (command === "loadTripState") await flushStagedDraft();
-  const result = await pythonRuntime.request(command, requestPayload);
-  if (command === "clearLocalData" && isRecord(result) && result.cleared === true) {
+  if (!valid()) return { cancelled: true };
+  if (command === "clearLocalData") {
+    if (pendingWrites.size) throw new Error("正在保存，请稍后重试清除。");
+    windowGeneration++;
+    clearingData = true;
+    try { return await clearLocalData(requestPayload); }
+    finally { clearingData = false; }
+  }
+  const response = pythonRuntime.request(command, requestPayload);
+  const result = await (command === "saveTripDraft" || command === "saveConfig" ? trackWrite(response) : response);
+  if (command === "saveTripDraft" && sameDraft(requestPayload)) draftDirty = false;
+  if (command === "savePreferences" || command === "loadPreferences") {
+    applyRuntimePreferences(result, command === "savePreferences");
+  }
+  return result;
+});
+
+async function clearLocalData(requestPayload: Record<string, unknown>) {
+  const result = await pythonRuntime.request("clearLocalData", requestPayload);
+  if (isRecord(result) && result.cleared === true) {
     maintenanceSleep = false;
     runtimePreferencesLoaded = true;
     stagedDraft = null;
+    draftDirty = false;
     draftGeneration++;
     cleanupUrgentAlert();
     if (windowStateSaveTimer) {
@@ -803,11 +982,8 @@ ipcMain.handle("railwatch:command", async (event, command: string, payload: Reco
     if (updaterCacheDir) updateManager?.discardDownload();
     try { applyRuntimePreferences(await pythonRuntime.request("loadPreferences")); } catch { /* Reload retries preferences. */ }
   }
-  if (command === "savePreferences" || command === "loadPreferences") {
-    applyRuntimePreferences(result, command === "savePreferences");
-  }
   return result;
-});
+}
 
 ipcMain.handle("railwatch:preview-alert-sound", async (event, selection: unknown) => {
   assertTrustedSender(event.senderFrame?.url);
@@ -821,16 +997,18 @@ ipcMain.on("railwatch:stop-sound-preview", (event) => {
 
 ipcMain.handle("railwatch:import-alert-sound", async (event) => {
   assertTrustedSender(event.senderFrame?.url);
-  if (quitAllowed || !mainWindow || mainWindow.isDestroyed()) throw new Error("应用窗口不可用。");
+  const generation = windowGeneration;
+  if (!acceptingWork() || !mainWindow || mainWindow.isDestroyed()) throw new Error("应用窗口不可用。");
   const result = await dialog.showOpenDialog(mainWindow, {
     title: "选择自定义提示音", properties: ["openFile"],
     filters: [{ name: "音频文件", extensions: ["wav", "mp3", "ogg", "m4a"] }],
   });
-  if (result.canceled || !result.filePaths[0] || quitAllowed) return null;
+  if (result.canceled || !result.filePaths[0] || generation !== windowGeneration) return null;
   const asset = await prepareSoundImport(result.filePaths[0]);
+  if (generation !== windowGeneration) return null;
   await validateImportedAlertSound(asset.audio);
-  if (quitAllowed) return null;
-  await storeImportedSound(asset);
+  if (generation !== windowGeneration || !acceptingWork()) return null;
+  await trackWrite(storeImportedSound(asset));
   return { file: asset.file, name: asset.name };
 });
 
@@ -854,7 +1032,7 @@ ipcMain.handle("railwatch:get-update-state", async (event) => {
 
 ipcMain.handle("railwatch:install-update", async (event) => {
   assertTrustedSender(event.senderFrame?.url);
-  if (installPending || exitPending || quitAllowed) {
+  if (installPending || exitPending || quitAllowed || closePending || clearingData) {
     return { ok: false, error: "正在安装更新或退出，请勿重复操作。" };
   }
   if (!updateManager) {
@@ -863,28 +1041,16 @@ ipcMain.handle("railwatch:install-update", async (event) => {
   if (updateManager.getState().phase !== "downloaded") {
     return { ok: false, error: "当前没有已下载完成的更新。" };
   }
-  if (runtimeContinuityUnknown) {
+  if (runtimeContinuityUnknown || recoveryUnknown) {
     return { ok: false, error: "运行时曾中断，无法确认任务已安全结束；请退出并重新启动后再安装更新。" };
   }
   installPending = true;
+  windowGeneration++;
   try {
-    await flushStagedDraft();
-    const result = await pythonRuntime.request<{ ready: boolean; reason?: string }>("prepareShutdown", { purpose: "install" }, { timeoutMs: 10000 });
-    if (!result.ready) return { ok: false, error: result.reason || "活动任务或未完成订单，更新已推迟。" };
-    if (!await updateManager.installUpdate()) {
-      throw new Error(updateManager.getState().error || "安装程序未能启动，请稍后重试。");
-    }
-    await finishExit();
+    await prepareAndExit("install", performance.now() + 10000);
     return { ok: true };
   } catch (error) {
-    quitAllowed = false;
-    let recoveryError = "";
-    try {
-      await pythonRuntime.request("cancelShutdown", {}, { timeoutMs: 5000 });
-    } catch {
-      recoveryError = " 后台未能恢复可用状态，请重启应用后再试。";
-    }
-    return { ok: false, error: `更新安装失败：${error instanceof Error ? error.message : String(error)}${recoveryError}` };
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   } finally {
     installPending = false;
   }
@@ -967,37 +1133,39 @@ ipcMain.handle("railwatch:open-data-dir", async (event) => {
 ipcMain.handle("railwatch:export-trip-bundle", async (event) => {
   assertTrustedSender(event.senderFrame?.url);
   const window = mainWindow;
-  if (quitAllowed || installPending || !window || window.isDestroyed()) throw new Error("应用窗口不可用。");
+  const generation = windowGeneration;
+  if (!acceptingWork() || !window || window.isDestroyed()) throw new Error("应用窗口不可用。");
   const bundle = await pythonRuntime.request("exportTripBundle");
   if (!isRecord(bundle)) throw new Error("后台未返回有效的行程备份。");
-  if (quitAllowed || installPending || window.isDestroyed()) return { cancelled: true };
+  if (generation !== windowGeneration || window.isDestroyed()) return { cancelled: true };
 
   const { canceled, filePath } = await dialog.showSaveDialog(window, {
     title: "导出脱敏备份", defaultPath: "railwatch-trip-backup.json", filters: TRIP_BUNDLE_FILTER,
     properties: ["showOverwriteConfirmation"],
   });
-  if (canceled || !filePath || quitAllowed || installPending || window.isDestroyed()) return { cancelled: true };
+  if (canceled || !filePath || generation !== windowGeneration || !acceptingWork() || window.isDestroyed()) return { cancelled: true };
   assertJsonBackupPath(filePath);
-  await writeTripBundle(filePath, bundle);
+  await trackWrite(writeTripBundle(filePath, bundle));
   return { ok: true };
 });
 
 ipcMain.handle("railwatch:import-trip-bundle", async (event) => {
   assertTrustedSender(event.senderFrame?.url);
   const window = mainWindow;
-  if (quitAllowed || installPending || !window || window.isDestroyed()) throw new Error("应用窗口不可用。");
+  const generation = windowGeneration;
+  if (!acceptingWork() || !window || window.isDestroyed()) throw new Error("应用窗口不可用。");
   const { canceled, filePaths } = await dialog.showOpenDialog(window, {
     title: "选择行程备份", properties: ["openFile"], filters: TRIP_BUNDLE_FILTER,
   });
-  if (canceled || !filePaths[0] || quitAllowed || installPending || window.isDestroyed()) return { cancelled: true };
+  if (canceled || !filePaths[0] || generation !== windowGeneration || window.isDestroyed()) return { cancelled: true };
   const bundle = await readTripBundle(filePaths[0]);
-  if (quitAllowed || installPending || window.isDestroyed()) return { cancelled: true };
+  if (generation !== windowGeneration || window.isDestroyed()) return { cancelled: true };
   const accepted = await confirmationBridge.request({
     title: "导入方案与收藏备份",
     message: "仅合并行程方案与路线收藏。备份不含乘车人与密钥，导入方案的自动提交与自动候补默认关闭。",
     okText: "导入备份",
   });
-  if (!accepted || quitAllowed || installPending || window.isDestroyed()) return { cancelled: true };
+  if (!accepted || generation !== windowGeneration || !acceptingWork() || window.isDestroyed()) return { cancelled: true };
   await pythonRuntime.request("importTripBundle", { bundle });
   return { ok: true };
 });
@@ -1027,13 +1195,15 @@ ipcMain.handle("railwatch:export-directory", async (event, directory: unknown) =
 
 ipcMain.handle("railwatch:prepare-log-export", async (event, directory: unknown, fileName: unknown) => {
   assertTrustedSender(event.senderFrame?.url);
-  if (quitAllowed) throw new Error("应用正在退出。");
+  const generation = windowGeneration;
+  if (!acceptingWork()) throw new Error("应用正在退出或维护。");
   const target = await validateLogExport(directory, fileName);
+  if (generation !== windowGeneration) return null;
   if (target.exists && !await confirmationBridge.request({
     title: "替换已有日志文件？", message: `该文件已存在：\n${target.filePath}\n\n替换后，原文件内容将被覆盖。`,
     okText: "替换文件", cancelText: "保留原文件", danger: true,
   })) return null;
-  if (quitAllowed) return null;
+  if (generation !== windowGeneration || !acceptingWork()) return null;
   recordExportPathGrant(target.filePath, grantedExportPaths);
   return target.filePath;
 });

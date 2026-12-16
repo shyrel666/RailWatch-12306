@@ -63,6 +63,27 @@ describe("Python runtime lifecycle", () => {
     expect(spawn).toHaveBeenCalledTimes(2);
   });
 
+  test("preparation exposes its JSON Lines id and remains bound to the original child", async () => {
+    const first = child(), second = child();
+    spawn.mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const onRequest = vi.fn();
+    const preparing = client.request("prepareShutdown", { purpose: "install" }, { onRequest });
+    const [id, current] = onRequest.mock.calls[0];
+    expect(JSON.parse(first.stdin.read().toString()).id).toBe(id);
+    expect(current()).toBe(true);
+    first.stdout.write(JSON.stringify({ type: "response", ok: true, id, result: { ready: true } }) + "\n");
+    await expect(preparing).resolves.toMatchObject({ ready: true });
+    const cancelling = client.request("cancelShutdown", { prepareRequestId: id });
+    const cancel = JSON.parse(first.stdin.read().toString());
+    expect(cancel.id).not.toBe(id);
+    expect(cancel.payload.prepareRequestId).toBe(id);
+    first.emit("error", new Error("lost"));
+    await expect(cancelling).rejects.toThrow("lost");
+    client.retry();
+    expect(current()).toBe(false);
+    expect(second.stdin.read()).toBeNull();
+  });
+
   test("slow startup can become ready without killing a healthy runtime", async () => {
     const first = child();
     spawn.mockReturnValue(first);

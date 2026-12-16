@@ -5,17 +5,39 @@ from __future__ import annotations
 import json
 import sys
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
+import time
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 from railwatch_bridge import RailWatchBridge, dumps_json
 from railwatch_preferences import validate_maintenance_sleep
+from railwatch_task import TaskCancelled
 
 
 # These commands signal cancellation without browser/network work. Keep them
 # off the ordinary queue so slow lookups cannot postpone stopping a task.
 CONTROL_COMMANDS = frozenset({"stopMonitor", "cancelRehearsal", "systemResumed", "cancelShutdown"})
+START_COMMANDS = {"startMonitor": "stopMonitor", "continueOrder": "stopMonitor", "rehearse": "cancelRehearsal"}
+# Cold searches save station caches. A detailed review flushes buffered telemetry.
+WRITE_COMMANDS = frozenset({
+    "saveConfig", "saveTripDraft", "savePreferences", "saveTrainFavorites", "saveTripPreset",
+    "deleteTripPreset", "importTripBundle", "addSaleReminder", "removeSaleReminder",
+    "searchStations", "refreshStations", "downloadChromeDriver", "runReview",
+    "clearRehearsalHistory", "dismissOrder", "clearLog", "exportLog",
+})
+MAINTENANCE_COMMANDS = frozenset({
+    "clearLocalData", "prepareShutdown", "closeBrowser", "analyzeQuery", "openLogin", "checkLogin",
+    "readPassengers", "readAlternateOptions", "checkEnvironment", "focusBrowser", "testNotification",
+})
+READ_COMMANDS = frozenset({
+    "getRuntimeInfo", "loadConfig", "loadTripState", "stationSaleTimes", "loadTripChoices",
+    "loadTripPresets", "exportTripBundle", "saleReminders", "runReviews", "queryPulse",
+    "rehearsalHistory", "orderHistory", "orderDetail", "taskActivity", "loadPreferences",
+    "notificationStatus", "syncServerTime",
+})
+DRAIN_COMMANDS = WRITE_COMMANDS | (MAINTENANCE_COMMANDS - {"prepareShutdown", "clearLocalData"})
 # A cold station cache can require a slow download. Queue these lookups apart
 # from ordinary commands so waiting searches cannot block settings or history.
 STATION_COMMANDS = frozenset({"searchStations", "refreshStations"})
@@ -25,6 +47,16 @@ TRIP_BUNDLE_COMMANDS = frozenset({
     "loadTripPresets", "saveTripPreset", "deleteTripPreset", "loadTripChoices",
     "saveTrainFavorites", "saveConfig", "exportTripBundle", "importTripBundle",
 })
+
+
+@dataclass
+class _Preparation:
+    request_id: str
+    through: int
+    deadline: float
+    failed: bool = False
+    cancelled: bool = False
+    ready: bool = False
 
 
 def configure_stdio() -> None:
@@ -44,10 +76,12 @@ class RailWatchRuntime:
     ):
         self._write_lock = threading.Lock()
         self._output_closed = False
-        self._maintenance_guard = threading.Lock()
-        self._active_commands = 0
-        self._pending_trip_bundle_commands = 0
-        self._clearing_data = False
+        self._guard = threading.Condition()
+        self._sequence = 0
+        self._pending: dict[int, str] = {}
+        self._stopped = {"stopMonitor": 0, "cancelRehearsal": 0}
+        self._preparation: Optional[_Preparation] = None
+        self._last_resumed = None
         self.writer = writer or self._stdout_writer
         self.bridge = bridge or RailWatchBridge(event_callback=self.emit_event)
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="railwatch-cmd")
@@ -88,55 +122,151 @@ class RailWatchRuntime:
                 or not isinstance(command, str) or not 0 < len(command) <= 80
                 or not isinstance(payload, dict)):
             return self._protocol_error(request_id)
-        if command in TRIP_BUNDLE_COMMANDS:
-            # Count queued requests as well so clearing data cannot overtake them.
-            with self._maintenance_guard:
-                future = self._trip_bundle_executor.submit(self._run_command, request_id, command, payload)
-                self._pending_trip_bundle_commands += 1
-            future.add_done_callback(self._trip_bundle_command_finished)
-            return future
-        executor = (self._control_executor if command in CONTROL_COMMANDS else
+        executor = (self._trip_bundle_executor if command in TRIP_BUNDLE_COMMANDS else
+                    self._control_executor if command in CONTROL_COMMANDS else
                     self._shutdown_executor if command in ("prepareShutdown", "taskActivity") else
                     self._station_executor if command in STATION_COMMANDS else self._executor)
-        return executor.submit(self._run_command, request_id, command, payload)
-
-    def _trip_bundle_command_finished(self, _future: Future) -> None:
-        with self._maintenance_guard:
-            self._pending_trip_bundle_commands -= 1
-
-    def _run_command(self, request_id, command: str, payload: dict) -> None:
+        sequence = None
         try:
-            with self._command_slot(command):
-                result = self._dispatch(command, payload)
-            self._write({"type": "response", "id": request_id, "ok": True, "result": result})
+            with self._guard:
+                sequence = self._accept(request_id, command, payload)
+                future = executor.submit(self._run_command, sequence, request_id, command, payload)
         except Exception as exc:
-            self._write(
-                {
-                    "type": "response",
-                    "id": request_id,
-                    "ok": False,
-                    "error": {"message": str(exc), "class": exc.__class__.__name__},
-                }
-            )
+            self._fail(sequence, request_id, exc)
+            future = Future()
+            future.set_result(None)
+            return future
+
+        def cancelled(done):
+            if done.cancelled():
+                self._fail(sequence, request_id, CancelledError("排队请求已取消。"))
+
+        future.add_done_callback(cancelled)
+        return future
+
+    def _accept(self, request_id, command, payload):
+        # All queues share this boundary. Never acquire a Bridge lock under _guard.
+        self._sequence += 1
+        seq = self._sequence
+        if "clearLocalData" in self._pending.values():
+            raise RuntimeError("正在清除本地数据，请等待清理完成。")
+        if command == "clearLocalData" and self._pending:
+            raise RuntimeError("其他操作尚未结束，尚未清除数据，请稍后重试。")
+        if self._preparation and command not in CONTROL_COMMANDS and command != "taskActivity":
+            raise RuntimeError("正在准备退出或安装更新。")
+        if command in self._stopped:
+            self._stopped[command] = seq
+        if command == "cancelShutdown":
+            reference = payload.get("prepareRequestId")
+            if reference == request_id:
+                raise ValueError("取消请求须使用独立的消息 ID。")
+            if self._preparation and reference == self._preparation.request_id:
+                self._preparation.cancelled = True
+                self._guard.notify_all()
+        if command == "prepareShutdown":
+            purpose = payload.get("purpose")
+            limit = 10000 if purpose == "install" else 45000
+            budget = payload.get("timeoutMs", limit)
+            if purpose not in ("install", "quit") or type(budget) is not int or budget <= 0:
+                raise ValueError("无效的退出准备请求。")
+            self._preparation = _Preparation(request_id, seq, time.monotonic() + min(budget, limit) / 1000)
+            self._last_resumed = None
+            if purpose == "quit":
+                for scope in self._stopped:
+                    self._stopped[scope] = seq
+        self._pending[seq] = command
+        return seq
+
+    def _finish(self, seq, success):
+        with self._guard:
+            command = self._pending.pop(seq)
+            prep = self._preparation
+            if prep and not success and seq < prep.through and command in DRAIN_COMMANDS:
+                prep.failed = True
+            if prep and seq == prep.through and not prep.ready:
+                self._resume(prep)
+            self._guard.notify_all()
+
+    def _fail(self, seq, request_id, exc):
+        try:
+            self._write({"type": "response", "id": request_id, "ok": False,
+                         "error": {"message": str(exc), "class": exc.__class__.__name__}})
+        finally:
+            if seq is not None:
+                self._finish(seq, False)
+
+    def _run_command(self, seq, request_id, command, payload):
+        try:
+            if command in START_COMMANDS:
+                with self._guard:
+                    self._check_start(command, seq)
+            result = self._dispatch(command, payload, seq)
+        except (Exception, TaskCancelled) as exc:
+            self._fail(seq, request_id, exc)
+            return
+        try:
+            self._write({"type": "response", "id": request_id, "ok": True, "result": result})
+        finally:
+            self._finish(seq, True)
+
+    def _check_start(self, command, seq):
+        if seq <= self._stopped[START_COMMANDS[command]]:
+            raise CancelledError("启动请求已被停止。")
 
     @contextmanager
-    def _command_slot(self, command):
-        clearing = command == "clearLocalData"
-        with self._maintenance_guard:
-            if self._clearing_data:
-                raise RuntimeError("正在清除本地数据，请等待清理完成。")
-            if clearing and (self._active_commands or self._pending_trip_bundle_commands):
-                raise RuntimeError("其他操作尚未结束，尚未清除数据，请稍后重试。")
-            self._active_commands += 1
-            if clearing:
-                self._clearing_data = True
-        try:
-            yield
-        finally:
-            with self._maintenance_guard:
-                self._active_commands -= 1
-                if clearing:
-                    self._clearing_data = False
+    def _publish(self, command, seq):
+        # Entered inside _task_lock at the exact point ownership changes.
+        with self._guard:
+            self._check_start(command, seq)
+            yield seq
+
+    def _prepare_shutdown(self, purpose):
+        with self._guard:
+            prep = self._preparation
+            if prep is None or prep.cancelled:
+                return {"ready": False, "reason": "没有有效的退出准备请求。"}
+            starting = any(cmd in START_COMMANDS for cmd in self._pending.values())
+        if purpose == "install":
+            activity = self.bridge.task_activity()
+            if starting or activity["state"] != "idle" or activity["unresolved_order"]:
+                return {"ready": False, "reason": "有活动任务或未完成订单，更新已推迟。", "activity": activity}
+
+        with self._guard:
+            while any(seq < prep.through and cmd in DRAIN_COMMANDS for seq, cmd in self._pending.items()):
+                remaining = prep.deadline - time.monotonic()
+                if prep.cancelled or remaining <= 0:
+                    return {"ready": False, "reason": "等待保存已取消或超时。"}
+                self._guard.wait(remaining)
+            if prep.failed or prep.cancelled or time.monotonic() >= prep.deadline:
+                return {"ready": False, "reason": "保存失败、准备已取消或超时。"}
+        result = self.bridge.prepare_shutdown(purpose, deadline=prep.deadline)
+        if result["ready"]:
+            with self._guard:
+                if not prep.cancelled and time.monotonic() < prep.deadline:
+                    prep.ready = True
+                    return {**result, "prepareRequestId": prep.request_id}
+            self.bridge.cancel_shutdown()
+            return {"ready": False, "reason": "退出准备已取消或超时。"}
+        return result
+
+    def _resume(self, prep):
+        self._preparation = None
+        self._last_resumed = prep.request_id
+        self._guard.notify_all()
+
+    def _cancel_shutdown(self, reference):
+        with self._guard:
+            prep = self._preparation
+            if not reference or not prep or prep.request_id != reference:
+                resumed = bool(reference and prep is None and reference == self._last_resumed)
+                return {"resumed": resumed, "prepareRequestId": reference}
+            if not prep.ready:
+                self._guard.wait_for(lambda: self._preparation is not prep, timeout=4)
+                return {"resumed": self._last_resumed == reference, "prepareRequestId": reference}
+        self.bridge.cancel_shutdown()
+        with self._guard:
+            self._resume(prep)
+        return {"resumed": True, "prepareRequestId": reference}
 
     def _dispatch_get_runtime_info(self, payload: dict):
         kwargs = {}
@@ -146,7 +276,8 @@ class RailWatchRuntime:
             kwargs["force"] = bool(payload["force"])
         return self.bridge.get_runtime_info(**kwargs) if kwargs else self.bridge.get_runtime_info()
 
-    def _dispatch(self, command: str, payload: dict):
+    def _dispatch(self, command: str, payload: dict, seq=None):
+        admission = self._publish(command, seq) if seq is not None and command in START_COMMANDS else None
         handlers = {
             "getRuntimeInfo": lambda: self._dispatch_get_runtime_info(payload),
             "loadConfig": lambda: self.bridge.load_config(),
@@ -176,8 +307,8 @@ class RailWatchRuntime:
             "runReviews": lambda: self.bridge.run_reviews(payload.get("limit", 20), payload.get("cursor")),
             "runReview": lambda: self.bridge.run_review(payload.get("run_id")),
             "queryPulse": lambda: self.bridge.query_pulse(payload.get("limit", 60)),
-            "rehearse": lambda: self.bridge.rehearse(payload.get("config") or payload, payload.get("options")),
-            "cancelRehearsal": lambda: self.bridge.cancel_rehearsal(),
+            "rehearse": lambda: self.bridge.rehearse(payload.get("config") or payload, payload.get("options"), admission=admission),
+            "cancelRehearsal": lambda: self.bridge.cancel_rehearsal(through=seq),
             "rehearsalHistory": lambda: self.bridge.rehearsal_history(payload.get("limit", 20)),
             "clearRehearsalHistory": lambda: self.bridge.clear_rehearsal_history(),
             "analyzeQuery": lambda: self.bridge.analyze_query(payload.get("config") or payload, request_id=payload.get("request_id")),
@@ -185,17 +316,18 @@ class RailWatchRuntime:
                 payload.get("config") or payload,
                 confirmed=bool(payload.get("confirmed", False)),
                 expected_dates=payload.get("expected_dates"),
+                admission=admission,
             ),
-            "continueOrder": lambda: self.bridge.continue_order(payload.get("intent_id"), payload.get("alternate_deadline")),
+            "continueOrder": lambda: self.bridge.continue_order(payload.get("intent_id"), payload.get("alternate_deadline"), admission=admission),
             "focusBrowser": lambda: self.bridge.focus_browser(),
             "orderHistory": lambda: self.bridge.order_history(payload.get("limit", 20), payload.get("cursor"), payload.get("status")),
             "orderDetail": lambda: self.bridge.order_detail(payload.get("intent_id")),
             "dismissOrder": lambda: self.bridge.dismiss_order(str(payload.get("intent_id", "")), confirmed=payload.get("confirmed") is True),
             "systemResumed": lambda: self.bridge.system_resumed(),
-            "stopMonitor": lambda: self.bridge.stop_monitor(),
+            "stopMonitor": lambda: self.bridge.stop_monitor(through=seq),
             "taskActivity": lambda: self.bridge.task_activity(),
-            "prepareShutdown": lambda: self.bridge.prepare_shutdown(payload.get("purpose")),
-            "cancelShutdown": lambda: self.bridge.cancel_shutdown(),
+            "prepareShutdown": lambda: self._prepare_shutdown(payload.get("purpose")),
+            "cancelShutdown": lambda: self._cancel_shutdown(payload.get("prepareRequestId")),
             "closeBrowser": lambda: self.bridge.close_browser(confirmed=bool(payload.get("confirmed", False))),
             "clearLocalData": lambda: self.bridge.clear_local_data(confirmed=bool(payload.get("confirmed", False))),
             "exportLog": lambda: self.bridge.export_log(payload.get("path"), entries=payload.get("entries")),
@@ -218,6 +350,9 @@ class RailWatchRuntime:
         return handlers[command]()
 
     def shutdown(self) -> None:
+        with self._guard:
+            for scope in self._stopped:
+                self._stopped[scope] = self._sequence
         self._control_executor.shutdown(wait=True)
         self._shutdown_executor.shutdown(wait=True)
         self._station_executor.shutdown(wait=True)

@@ -6,11 +6,12 @@ import { beforeEach, expect, test, vi } from "vitest";
 
 const harness = vi.hoisted(() => ({
   listeners: new Map<string, (...args: any[]) => void>(),
+  runtimeListeners: new Map<string, (...args: any[]) => void>(),
   quit: vi.fn(), request: vi.fn(), stop: vi.fn(), forceStop: vi.fn(),
   confirmDialog: vi.fn(), cleanupAlert: vi.fn(), cancelConfirmations: vi.fn(),
   ready: undefined as undefined | (() => void),
   windowListeners: new Map<string, (...args: any[]) => void>(),
-  hide: vi.fn(), show: vi.fn(),
+  hide: vi.fn(), show: vi.fn(), setEnabled: vi.fn(),
   visible: false, packaged: false,
   ipcListeners: new Map<string, (...args: any[]) => void>(),
   ipcHandlers: new Map<string, (...args: any[]) => any>(),
@@ -57,6 +58,7 @@ vi.mock("electron", () => ({
     on = (name: string, listener: (...args: any[]) => void) => harness.windowListeners.set(name, listener);
     loadURL = (url: string) => { harness.rendererUrl = url; return harness.loadFailure ? Promise.reject(harness.loadFailure) : Promise.resolve(); }; hide = harness.hide; show = harness.show;
     reload = harness.reload;
+    setEnabled = harness.setEnabled;
     isDestroyed = () => false; isMinimized = () => false;
     isVisible = () => harness.visible;
     isMaximized = () => harness.maximized;
@@ -100,7 +102,21 @@ vi.mock("node:fs/promises", async original => {
 vi.mock("electron-updater", () => ({ autoUpdater: harness.autoUpdater }));
 vi.mock("../nsisUpdater", () => ({ RailWatchNsisUpdater: class {} }));
 vi.mock("../pythonRuntime", () => ({
-  RailWatchPythonRuntimeClient: class { request = harness.request; stop = harness.stop; forceStop = harness.forceStop; on = vi.fn(); },
+  RailWatchPythonRuntimeClient: class {
+    next = 0;
+    request(...args: any[]) {
+      const id = String(++this.next);
+      args[2]?.onRequest?.(id, () => true);
+      const response = harness.request(...args);
+      if (args[0] === "prepareShutdown") {
+        return response.then((result: any) => ({ prepareRequestId: id, ...result }));
+      }
+      return response;
+    }
+    stop = harness.stop;
+    forceStop = harness.forceStop;
+    on = (name: string, listener: (...args: any[]) => void) => harness.runtimeListeners.set(name, listener);
+  },
 }));
 vi.mock("../updateManager", () => ({ createUpdateManager: (options: unknown) => {
   harness.updaterOptions = options;
@@ -135,6 +151,7 @@ beforeEach(async () => {
   vi.unstubAllGlobals();
   for (const key of Object.keys(harness.autoUpdater)) delete harness.autoUpdater[key];
   harness.listeners.clear();
+  harness.runtimeListeners.clear();
   harness.windowListeners.clear();
   harness.webListeners.clear();
   harness.visible = false;
@@ -146,8 +163,9 @@ beforeEach(async () => {
   harness.hide.mockImplementation(() => { harness.visible = false; });
   harness.ipcListeners.clear();
   harness.ipcHandlers.clear();
-  harness.request.mockImplementation(async command => command === "taskActivity"
-    ? { state: "idle", unresolved_order: false } : { ready: true });
+  harness.request.mockImplementation(async (command, payload) => command === "taskActivity"
+    ? { state: "idle", unresolved_order: false }
+    : command === "cancelShutdown" ? { resumed: true, ...payload } : { ready: true });
   harness.confirmDialog.mockResolvedValue(false);
   harness.forceStop.mockResolvedValue(undefined);
   harness.loadFailure = undefined;
@@ -394,6 +412,132 @@ test("invalid and oversized trip backup files never reach confirmation or Python
   }
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(accept => { resolve = accept; });
+  return { promise, resolve };
+}
+
+const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+const sender = () => ({ senderFrame: { url: harness.rendererUrl } });
+const invoke = (name: string, payload = {}) => harness.ipcHandlers.get("railwatch:command")!(sender(), name, payload);
+const installUpdate = () => harness.ipcHandlers.get("railwatch:install-update")!(sender());
+function expectPreparation(purpose: "install" | "quit") {
+  const requests = harness.request.mock.calls.filter(([name]) => name === "prepareShutdown");
+  expect(requests).toHaveLength(1);
+  const [, payload, options] = requests[0];
+  expect(payload).toEqual({ purpose, timeoutMs: options.timeoutMs });
+  expect(options.timeoutMs).toBeGreaterThan(0);
+  expect(options.timeoutMs).toBeLessThanOrEqual(purpose === "install" ? 10000 : 45000);
+  expect(options.onRequest).toBeTypeOf("function");
+}
+const stage = (revision: number, train_code = "G1") =>
+  harness.ipcListeners.get("railwatch:stage-draft")!(sender(), { revision, config: { train_code } });
+
+test("tray stop revokes a pending summary without dismissing a rehearsal prompt", async () => {
+  harness.request.mockResolvedValue({ close_to_tray: true });
+  harness.confirmDialog.mockResolvedValue(true);
+  harness.ready!();
+  harness.windowListeners.get("close")!({ preventDefault: vi.fn() });
+  await turn();
+  const answer = deferred<boolean>();
+  harness.confirmDialog.mockReturnValue(answer.promise);
+  const monitor = invoke("startMonitor");
+  const rehearsal = invoke("rehearse");
+  await turn();
+  const menu = harness.buildFromTemplate.mock.lastCall![0];
+  const before = harness.cancelConfirmations.mock.calls.length;
+  menu.find((item: any) => item.label === "停止监控").click();
+  answer.resolve(true);
+  await Promise.all([monitor, rehearsal]);
+  expect(harness.request.mock.calls.map(([command]) => command).slice(-2)).toEqual(["stopMonitor", "rehearse"]);
+  expect(harness.request).not.toHaveBeenCalledWith("startMonitor", expect.anything());
+  expect(harness.cancelConfirmations).toHaveBeenCalledTimes(before);
+  await invoke("startMonitor");
+  expect(harness.request).toHaveBeenCalledWith("startMonitor", { confirmed: true });
+});
+
+test.each(["stop", "reload", "close", "install", "quit"])("%s invalidates startup before preferences resolve", async action => {
+  const prefs = deferred<{}>();
+  harness.request.mockReturnValueOnce(prefs.promise);
+  harness.ready!();
+  harness.confirmDialog.mockResolvedValue(true);
+  const pending = invoke("startMonitor", { confirmed: true });
+  if (action === "stop") await invoke("stopMonitor");
+  if (action === "reload") harness.webListeners.get("did-start-loading")!();
+  if (action === "close") {
+    harness.request.mockResolvedValueOnce({ close_to_tray: true });
+    harness.windowListeners.get("close")!({ preventDefault: vi.fn() });
+    await turn();
+  }
+  if (action === "install") {
+    harness.request.mockResolvedValueOnce({ ready: false, reason: "busy" });
+    await installUpdate();
+  }
+  if (action === "quit") {
+    harness.request.mockResolvedValueOnce({ state: "busy" });
+    harness.confirmDialog.mockResolvedValueOnce(false);
+    await exitAttempt();
+  }
+  prefs.resolve({});
+  await expect(pending).resolves.toEqual({ cancelled: true });
+  expect(harness.request).not.toHaveBeenCalledWith("startMonitor", expect.anything());
+});
+
+test.each(["edit-back", "debounce", "midnight"])("pending summary handles %s", async action => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(new Date("2026-10-01T15:59:59Z"));
+    harness.ready!();
+    await turn();
+    stage(1);
+    const answer = deferred<boolean>();
+    harness.confirmDialog.mockReturnValue(answer.promise);
+    const pending = invoke("startMonitor");
+    if (action === "edit-back") stage(2, "G2");
+    if (action === "midnight") vi.setSystemTime(new Date("2026-10-01T16:00:00Z"));
+    stage(3);
+    answer.resolve(true);
+    if (action === "debounce") {
+      await pending;
+      expect(harness.request).toHaveBeenCalledWith("startMonitor", { confirmed: true });
+    } else {
+      await expect(pending).rejects.toThrow(/发生变化/);
+      expect(harness.request).not.toHaveBeenCalledWith("startMonitor", expect.anything());
+    }
+  } finally { vi.useRealTimers(); }
+});
+
+test.each(["save", "prepare", "exit", "uac"])("install handles a late edit or runtime loss at %s", async phase => {
+  harness.ready!();
+  stage(1);
+  const gate = deferred<boolean>();
+  harness.request.mockImplementation(async (name, payload) => {
+    if (name === "cancelShutdown") return { resumed: true, ...payload };
+    if ((phase === "save" && name === "saveTripDraft" && payload.revision === 1)
+        || (["prepare", "exit"].includes(phase) && name === "prepareShutdown")) await gate.promise;
+    return { ready: true };
+  });
+  if (phase === "uac") harness.installUpdate.mockReturnValue(gate.promise);
+  const pending = installUpdate();
+  await turn();
+  if (phase === "exit") harness.runtimeListeners.get("exit")!();
+  else stage(2, "G2");
+  gate.resolve(false);
+  const result = await pending;
+  await turn();
+  expect(result.ok).toBe(false);
+  expect(harness.installUpdate).toHaveBeenCalledTimes(phase === "uac" ? 1 : 0);
+  expect(harness.quit).not.toHaveBeenCalled();
+  const calls = harness.request.mock.calls;
+  if (phase === "exit") {
+    expect(calls.map(([name]) => name)).not.toContain("cancelShutdown");
+  } else {
+    expect(calls.at(-1)?.slice(0, 2)).toEqual(["saveTripDraft", { config: { train_code: "G2" }, revision: 2 }]);
+    if (phase !== "save") expect(calls.at(-2)?.slice(0, 2)).toEqual(["cancelShutdown", { prepareRequestId: "3" }]);
+  }
+});
+
 test("update installation keeps the runtime alive until launch acknowledgement", async () => {
   harness.ready!();
   let launched!: (value: boolean) => void;
@@ -402,7 +546,8 @@ test("update installation keeps the runtime alive until launch acknowledgement",
   const install = harness.ipcHandlers.get("railwatch:install-update")!;
   const pending = install(event);
   await new Promise(resolve => setImmediate(resolve));
-  expect(harness.request).toHaveBeenCalledWith("prepareShutdown", { purpose: "install" }, { timeoutMs: 10000 });
+  expectPreparation("install");
+  expect(harness.setEnabled).toHaveBeenCalledWith(false);
   expect(harness.stop).not.toHaveBeenCalled();
   expect(harness.quit).not.toHaveBeenCalled();
   expect((await install(event)).ok).toBe(false);
@@ -416,6 +561,147 @@ test("update installation keeps the runtime alive until launch acknowledgement",
   expect(harness.quit).toHaveBeenCalledOnce();
 });
 
+test("install waits for an accepted save and a failed write prevents launch", async () => {
+  harness.ready!();
+  const save = deferred<void>();
+  harness.request.mockImplementationOnce(async () => {
+    await save.promise;
+    throw new Error("disk full");
+  });
+  const writing = expect(invoke("saveConfig")).rejects.toThrow("disk full");
+  const installing = installUpdate();
+  await turn();
+  const before = harness.installUpdate.mock.calls.length;
+  save.resolve();
+  await writing;
+  expect(await installing).toEqual({ ok: false, error: "disk full" });
+  expect(before).toBe(0);
+  expect(harness.request.mock.calls.map(([name]) => name)).not.toContain("prepareShutdown");
+  expect(harness.installUpdate).not.toHaveBeenCalled();
+});
+
+test("an open backup dialog is invalidated but an accepted rename drains before quit", async () => {
+  harness.ready!();
+  const root = mkdtempSync(path.join(os.tmpdir(), "railwatch-drain-"));
+  const started = deferred<void>(), release = deferred<void>();
+  const choice = deferred<{ canceled: boolean; filePath: string }>();
+  const save = harness.ipcHandlers.get("railwatch:export-trip-bundle")!;
+  const selected = path.join(root, "saved.json");
+  const stale = path.join(root, "late.json");
+  try {
+    harness.saveDialog.mockReturnValueOnce(choice.promise);
+    const old = save(sender());
+    await turn();
+    harness.installUpdate.mockResolvedValueOnce(false);
+    await installUpdate();
+    choice.resolve({ canceled: false, filePath: stale });
+    expect(await old).toEqual({ cancelled: true });
+    expect(existsSync(stale)).toBe(false);
+
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(rename).mockImplementationOnce(async (from, to) => {
+      started.resolve();
+      await release.promise;
+      return fs.rename(from, to);
+    });
+    harness.saveDialog.mockResolvedValueOnce({ canceled: false, filePath: selected });
+    const pending = save(sender());
+    await started.promise;
+    await exitAttempt();
+    expect(harness.quit).not.toHaveBeenCalled();
+    release.resolve();
+    expect(await pending).toEqual({ ok: true });
+    await turn();
+    expect(existsSync(selected)).toBe(true);
+    expect(harness.quit).toHaveBeenCalledOnce();
+  } finally {
+    release.resolve();
+    choice.resolve({ canceled: true, filePath: stale });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an edit after the quit barrier cancels the round and resaves only after acknowledgement", async () => {
+  harness.ready!();
+  stage(1);
+  const ready = deferred<{}>(), resume = deferred<{}>();
+  harness.request.mockImplementation(async name => {
+    if (name === "prepareShutdown") return ready.promise;
+    if (name === "cancelShutdown") return resume.promise;
+    return { state: "idle" };
+  });
+  await exitAttempt();
+  stage(2, "G2");
+  ready.resolve({ ready: true });
+  await turn();
+  expect(harness.request.mock.lastCall?.slice(0, 2)).toEqual(["cancelShutdown", { prepareRequestId: "4" }]);
+  stage(3, "G3");
+  resume.resolve({ resumed: true, prepareRequestId: "4" });
+  await turn();
+  expect(harness.request.mock.lastCall?.[1]).toEqual({ config: { train_code: "G3" }, revision: 3 });
+  expect(harness.quit).not.toHaveBeenCalled();
+});
+
+test.each(["missing", "stale"])("a %s ready id cannot launch and a stale recovery cannot resave", async mode => {
+  harness.ready!();
+  const ready = deferred<{}>(), cancel = deferred<{}>();
+  harness.request.mockReturnValueOnce(ready.promise).mockReturnValueOnce(cancel.promise);
+  const pending = installUpdate();
+  await turn();
+  ready.resolve({ ready: true, prepareRequestId: mode === "missing" ? undefined : "old" });
+  await turn();
+  stage(2);
+  cancel.resolve({ resumed: true, prepareRequestId: "old" });
+  expect(await pending).toMatchObject({ ok: false, error: expect.stringContaining("后台未能恢复") });
+  expect(harness.installUpdate).not.toHaveBeenCalled();
+  expect(harness.request.mock.calls.map(([name]) => name)).toEqual(["loadPreferences", "prepareShutdown", "cancelShutdown"]);
+});
+
+test("late installer acknowledgement cannot finish a timed-out install", async () => {
+  vi.useFakeTimers();
+  const ack = deferred<boolean>();
+  try {
+    harness.ready!();
+    harness.installUpdate.mockReturnValueOnce(ack.promise);
+    const installing = installUpdate();
+    await vi.advanceTimersByTimeAsync(10001);
+    expect(await installing).toMatchObject({ ok: false, error: expect.stringContaining("超时") });
+    ack.resolve(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await installUpdate()).ok).toBe(false);
+    expect(harness.installUpdate).toHaveBeenCalledOnce();
+    expect(harness.quit).not.toHaveBeenCalled();
+  } finally {
+    ack.resolve(false);
+    vi.useRealTimers();
+  }
+});
+
+test("an edit during the recovery write also reaches disk before admission reopens", async () => {
+  harness.ready!();
+  const gate = deferred<void>();
+  const saving = deferred<void>();
+  harness.installUpdate.mockImplementationOnce(async () => {
+    stage(1);
+    return false;
+  });
+  harness.request.mockImplementation(async (name, payload) => {
+    if (name === "cancelShutdown") return { resumed: true, ...payload };
+    if (name === "saveTripDraft" && payload.revision === 1) {
+      saving.resolve();
+      await gate.promise;
+    }
+    return { ready: true };
+  });
+  const pending = installUpdate();
+  try {
+    await saving.promise;
+    stage(2, "G2");
+  } finally { gate.resolve(); }
+  expect((await pending).ok).toBe(false);
+  expect(harness.request.mock.lastCall?.[1]).toEqual({ revision: 2, config: { train_code: "G2" } });
+});
+
 test("asynchronous install failure restores admission without stopping or quitting", async () => {
   harness.ready!();
   harness.installUpdate.mockImplementation(() => new Promise(resolve => setImmediate(() => {
@@ -425,7 +711,8 @@ test("asynchronous install failure restores admission without stopping or quitti
   const event = { senderFrame: { url: harness.rendererUrl } };
   const result = await harness.ipcHandlers.get("railwatch:install-update")!(event);
   expect(result).toEqual({ ok: false, error: expect.stringContaining("installer spawn failed") });
-  expect(harness.request).toHaveBeenCalledWith("cancelShutdown", {}, { timeoutMs: 5000 });
+  expect(harness.request).toHaveBeenCalledWith("cancelShutdown", { prepareRequestId: "2" }, { timeoutMs: 5000 });
+  expect(harness.setEnabled).toHaveBeenLastCalledWith(true);
   expect(harness.stop).not.toHaveBeenCalled();
   expect(harness.quit).not.toHaveBeenCalled();
   await expect(harness.ipcHandlers.get("railwatch:command")!(event, "getRuntimeInfo")).resolves.toBeTruthy();
@@ -433,7 +720,7 @@ test("asynchronous install failure restores admission without stopping or quitti
 
 test("an active task or unresolved order prevents installer launch", async () => {
   harness.ready!();
-  harness.request.mockResolvedValue({ ready: false, reason: "未完成订单" });
+  harness.request.mockResolvedValueOnce({ ready: false, reason: "未完成订单" });
   const event = { senderFrame: { url: harness.rendererUrl } };
   expect(await harness.ipcHandlers.get("railwatch:install-update")!(event)).toEqual({ ok: false, error: "未完成订单" });
   expect(harness.installUpdate).not.toHaveBeenCalled();
@@ -458,7 +745,7 @@ test("failed shutdown recovery is reported instead of claiming the app is ready"
 
 test("idle exit completes normal shutdown without force or confirmation", async () => {
   await exitAttempt();
-  expect(harness.request).toHaveBeenCalledWith("prepareShutdown", { purpose: "quit" }, { timeoutMs: 45000 });
+  expectPreparation("quit");
   expect(harness.confirmDialog).not.toHaveBeenCalled();
   expect(harness.stop).toHaveBeenCalledOnce();
   expect(harness.forceStop).not.toHaveBeenCalled();
@@ -502,7 +789,7 @@ test.each(["not-ready", "timeout"])("failed shutdown (%s) offers force exit with
   await exitAttempt();
   expect(harness.forceStop).toHaveBeenCalledOnce();
   expect(harness.quit).toHaveBeenCalledOnce();
-  expect(harness.request.mock.calls.map(call => call[0])).toEqual(["taskActivity", "prepareShutdown"]);
+  expect(harness.request.mock.calls.map(call => call[0])).toEqual(["taskActivity", "prepareShutdown", "cancelShutdown"]);
 });
 
 test("repeated exit requests share one pending force-exit confirmation", async () => {
@@ -705,7 +992,7 @@ test("closing a failed page bypasses the tray and uses native busy confirmation 
   expect(harness.trayInstances).toHaveLength(0);
   expect(harness.hide).not.toHaveBeenCalled();
   expect(harness.request).toHaveBeenCalledWith("saveTripDraft", draft, { timeoutMs: 10000 });
-  expect(harness.request).toHaveBeenCalledWith("prepareShutdown", { purpose: "quit" }, { timeoutMs: 45000 });
+  expectPreparation("quit");
   expect(harness.stop).toHaveBeenCalledOnce();
   expect(harness.quit).toHaveBeenCalledOnce();
 });
@@ -721,7 +1008,7 @@ test("the window close button exits after a page load failure even with close-to
 
   expect(harness.trayInstances).toHaveLength(0);
   expect(harness.hide).not.toHaveBeenCalled();
-  expect(harness.request).toHaveBeenCalledWith("prepareShutdown", { purpose: "quit" }, { timeoutMs: 45000 });
+  expectPreparation("quit");
   expect(harness.quit).toHaveBeenCalledOnce();
 });
 
@@ -877,7 +1164,7 @@ test("macOS gets an edit menu, a PNG icon and release-page-only updates", async 
   // Cmd+Q and the app menu's Quit reach before-quit, which keeps the safe exit path.
   const quitting = await exitAttempt();
   expect(quitting.preventDefault).toHaveBeenCalled();
-  expect(harness.request).toHaveBeenCalledWith("prepareShutdown", { purpose: "quit" }, { timeoutMs: 45000 });
+  expectPreparation("quit");
 });
 
 test("Windows keeps no application menu, the ICO icon and NSIS auto-download", async () => {

@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from dataclasses import asdict, dataclass, replace
 from copy import deepcopy
@@ -335,7 +336,7 @@ def idle_browser_command(method):
     @wraps(method)
     def call(self, *args, **kwargs):
         with self._task_lock:
-            if self._admission_closed or self.is_monitoring or self._browser_busy:
+            if self._admission_closed or self._release_unknown or self.is_monitoring or self._browser_busy:
                 raise RuntimeError("监控运行中或浏览器正在操作，请等待当前操作结束。")
             self._browser_busy = True
             self._browser_operation = method.__name__
@@ -346,6 +347,7 @@ def idle_browser_command(method):
             with self._task_lock:
                 self._browser_busy = False
                 self._browser_operation = None
+                self._browser_idle.notify_all()
     return call
 
 
@@ -362,6 +364,9 @@ class RailWatchBridge:
         self.device_id_protector = None
         self._task = None
         self._task_lock = threading.RLock()
+        self._browser_idle = threading.Condition(self._task_lock)
+        self._release_unknown = False
+        self._task_sequence = self._rehearsal_sequence = 0
         self._browser_busy = False
         self._browser_operation = None
         self._rehearsal_cancel = None
@@ -434,14 +439,23 @@ class RailWatchBridge:
         with self._task_lock:
             task = self._task if self.is_monitoring else None
             operation = (task.status if task else self._browser_operation if self._browser_busy else None)
-            return {"state": "busy" if task or self._browser_busy else "idle",
+            return {"state": "busy" if task or self._browser_busy or self._release_unknown else "idle",
                     "run_id": task.run_id if task else None, "operation": operation,
                     "unresolved_order": bool(self.order_journal.pending()), "checked_at": time.time()}
 
-    def prepare_shutdown(self, purpose: str) -> dict:
+    def prepare_shutdown(self, purpose: str, *, deadline=None) -> dict:
         """Close admission under the task lock before stopping or installing."""
         if purpose not in ("quit", "install"):
             raise ValueError("无效的退出准备类型。")
+        if deadline is None:
+            deadline = time.monotonic() + (10 if purpose == "install" else 45)
+
+        def remaining():
+            return max(0, deadline - time.monotonic())
+
+        def refused(reason):
+            return {"ready": False, "reason": reason, "activity": self.task_activity()}
+
         with self._task_lock:
             if self._admission_closed:
                 return {"ready": False, "reason": "退出或更新准备已在进行。", "activity": self.task_activity()}
@@ -449,39 +463,52 @@ class RailWatchBridge:
             if purpose == "install" and (activity["state"] != "idle" or activity["unresolved_order"]):
                 return {"ready": False, "reason": "有活动任务或未完成订单，更新已推迟。", "activity": activity}
             self._admission_closed = True
-            self._invalidate_runtime_caches(connectivity=True)
-            if self._rehearsal_cancel is not None:
-                self._rehearsal_cancel.set()
-            task = self._task if self.is_monitoring else None
-            if task:
-                task.cancel.set()
-                self._transition(task, "stopping")
-        if task and not task.done.wait(20):
-            with self._task_lock:
-                self._admission_closed = False
-            return {"ready": False, "reason": "任务停止超时，请稍后重试退出。", "activity": self.task_activity()}
-        # Browser commands reserve _browser_busy for their entire operation.
-        deadline = time.monotonic() + 20
-        while True:
-            with self._task_lock:
-                busy = self._browser_busy
-            if not busy or time.monotonic() >= deadline:
-                break
-            time.sleep(0.05)
-        if busy:
-            with self._task_lock:
-                self._admission_closed = False
-            return {"ready": False, "reason": "浏览器操作尚未结束，请稍后重试。", "activity": self.task_activity()}
+        ready = False
         try:
-            self._shutdown_browser()
+            self._invalidate_runtime_caches(connectivity=True)
+            with self._task_lock:
+                if self._rehearsal_cancel is not None:
+                    self._rehearsal_cancel.set()
+                task = self._task if self.is_monitoring else None
+                if task:
+                    task.cancel.set()
+                    self._transition(task, "stopping")
+            if task:
+                if not task.done.wait(min(20, remaining())):
+                    return refused("任务停止超时，请稍后重试退出。")
+                if task.thread and task.thread.is_alive():
+                    task.thread.join(remaining())
+                if task.active:
+                    return refused("任务尚未释放，请稍后重试。")
+            with self._browser_idle:
+                if not self._browser_idle.wait_for(lambda: not self._browser_busy, remaining()):
+                    return refused("浏览器操作尚未结束，请稍后重试。")
+            # A tick already in progress may still write reminders and schedules.
+            if not self._idle_lock.acquire(timeout=remaining()):
+                return refused("后台保存尚未完成。")
+            self._idle_lock.release()
+            if self._keychain_migration or self._keychain_write_lock.locked():
+                return refused("通知设置尚未保存完成。")
+            if not remaining():
+                return refused("退出准备超时。")
+            if remaining() >= 5:
+                self._shutdown_browser()
+            else:
+                self._shutdown_browser(timeout=remaining())
             self.order_journal.flush_checks()
             self.order_journal.flush_telemetry()
-            self._flush_train_schedules()
-        except Exception:
+            self.train_schedules.flush()
             with self._task_lock:
-                self._admission_closed = False
-            raise
-        return {"ready": True, "activity": self.task_activity()}
+                activity = self.task_activity()
+                if (not self._admission_closed or not remaining() or activity["state"] != "idle"
+                        or (purpose == "install" and activity["unresolved_order"])):
+                    return {"ready": False, "reason": "准备超时、任务未释放或仍有未完成订单。", "activity": activity}
+                ready = True
+                return {"ready": True, "activity": activity}
+        finally:
+            if not ready:
+                with self._task_lock:
+                    self._admission_closed = False
 
     def _shutdown_browser(self, timeout: float = 5) -> None:
         """Bound IPC waiting, while retaining browser ownership until cleanup ends."""
@@ -501,8 +528,10 @@ class RailWatchBridge:
                 errors.append(exc)
             finally:
                 with self._task_lock:
+                    self._release_unknown = bool(errors)
                     self._browser_busy = False
                     self._browser_operation = None
+                    self._browser_idle.notify_all()
                 done.set()
 
         threading.Thread(target=cleanup, name="railwatch-browser-cleanup", daemon=True).start()
@@ -869,6 +898,8 @@ class RailWatchBridge:
     def _idle_tick(self) -> None:
         # Clearing local data takes the same lock, so no step writes into a directory being reset.
         with self._idle_lock:
+            if self._admission_closed:
+                return
             for step in (self._remind_sales, self._idle_keep_alive, self._flush_schedules_periodically):
                 try:
                     step()
@@ -931,7 +962,7 @@ class RailWatchBridge:
         if not load_ui_preferences(self.data_dir)["idle_keep_alive"]:
             return
         with self._task_lock:
-            if (self.driver is None or self._admission_closed or self.is_monitoring or self._browser_busy
+            if (self.driver is None or self._admission_closed or self._release_unknown or self.is_monitoring or self._browser_busy
                     or self._rehearsal_cancel is not None):
                 return
         if self.order_journal.pending():
@@ -1398,7 +1429,7 @@ class RailWatchBridge:
             return [], getattr(analyzer, "last_query", {})
 
     @idle_browser_command
-    def rehearse(self, raw_config, options=None):
+    def rehearse(self, raw_config, options=None, *, admission=None):
         config = validate_config(raw_config)
         if self.order_journal.pending():
             raise RuntimeError("存在待支付或待核对订单，请先处理原订单。")
@@ -1411,7 +1442,8 @@ class RailWatchBridge:
                                    or any(type(value) is not bool for value in options.values())):
             raise ValueError("彩排选项无效。")
         cancel = threading.Event()
-        with self._task_lock:
+        with self._task_lock, admission or nullcontext(0) as sequence:
+            self._rehearsal_sequence = sequence
             self._rehearsal_cancel = cancel
             if self._admission_closed:
                 cancel.set()
@@ -1439,9 +1471,9 @@ class RailWatchBridge:
         with self._driver_call_lock, cancellable_browser(self.driver, cancel):
             return runner.run(trigger="task" if run_id else "manual", cancel=cancel, run_id=run_id)
 
-    def cancel_rehearsal(self):
+    def cancel_rehearsal(self, *, through=None):
         with self._task_lock:
-            cancel = self._rehearsal_cancel
+            cancel = self._rehearsal_cancel if through is None or self._rehearsal_sequence <= through else None
             if cancel is not None:
                 cancel.set()
             return {"cancelled": cancel is not None}
@@ -1556,7 +1588,7 @@ class RailWatchBridge:
         except Exception as exc:
             self.log(f"车次时刻记录保存失败：{exc}", "WARN")
 
-    def start_monitor(self, raw_config: dict, confirmed: bool = False, expected_dates: Optional[list] = None) -> dict:
+    def start_monitor(self, raw_config: dict, confirmed: bool = False, expected_dates: Optional[list] = None, *, admission=None) -> dict:
         requested_at = time.time()
         config = validate_config(raw_config)
         config.pop("_confirmed_dates", None)  # A previous task's snapshot cannot constrain a new confirmation.
@@ -1572,7 +1604,7 @@ class RailWatchBridge:
         if self.notification_credentials_pending:
             self.log(KEYCHAIN_PENDING_HINT, "WARN")
         with self._task_lock:
-            if self._admission_closed or self.is_monitoring or self._browser_busy:
+            if self._admission_closed or self._release_unknown or self.is_monitoring or self._browser_busy:
                 raise RuntimeError("监控运行中或正在停止，请等待当前任务退出。")
             target = resolve_sale_timestamp(config) if config.get("timer_enabled") else None
             actual_dates = self._valid_dates(config, max(requested_at, target or requested_at), announce=True)
@@ -1583,7 +1615,9 @@ class RailWatchBridge:
             from railwatch_rehearsal import public_trip
             self.order_journal.mark(task.run_id, "target_sale", detail={"target_at": target, "trip": public_trip(config)})
             # Publish ownership only after the required startup record succeeds.
-            self._task = task
+            with admission or nullcontext(0) as sequence:
+                self._task_sequence = sequence
+                self._task = task
             self.state = replace(self.state.with_safety(config["auto_submit"], config["auto_alternate"]).with_monitoring(True), human_action={}, prefill={}, prefill_notice="")
             self._transition(task, "preparing")
             task.thread = threading.Thread(target=lambda: self._run_task_worker(task, lambda: self._monitor_worker(deepcopy(config), task)), name=f"railwatch-monitor-{task.run_id[:8]}", daemon=True)
@@ -1593,7 +1627,7 @@ class RailWatchBridge:
 
     def dismiss_order(self, intent_id: str, confirmed: bool = False) -> dict:
         with self._task_lock:
-            if self._admission_closed or self.is_monitoring or self._browser_busy:
+            if self._admission_closed or self._release_unknown or self.is_monitoring or self._browser_busy:
                 raise RuntimeError("请等待当前监控或浏览器任务退出后再结束核对。")
             pending = self.order_journal.pending()
             if not pending or not intent_id or pending["intent"]["intent_id"] != intent_id:
@@ -1627,10 +1661,10 @@ class RailWatchBridge:
         detail["summary"]["check_failures"] = self._order_check_failures if detail["summary"]["observing"] else 0
         return detail
 
-    def continue_order(self, intent_id: Optional[str] = None, alternate_deadline=None) -> dict:
+    def continue_order(self, intent_id: Optional[str] = None, alternate_deadline=None, *, admission=None) -> dict:
         """Resume only the saved intent; never replay an uncertain submission."""
         with self._task_lock:
-            if self._admission_closed or self.is_monitoring or self._browser_busy:
+            if self._admission_closed or self._release_unknown or self.is_monitoring or self._browser_busy:
                 raise RuntimeError("请等待当前浏览器任务退出后再继续处理")
             pending = self.order_journal.pending()
             if not pending:
@@ -1643,7 +1677,9 @@ class RailWatchBridge:
                 self.order_journal.revise_alternate_deadline(intent_id, alternate_deadline)
                 pending = self.order_journal.pending()
             task = MonitorTask(pending["config"])
-            self._task = task
+            with admission or nullcontext(0) as sequence:
+                self._task_sequence = sequence
+                self._task = task
             self._transition(task, "reconciling", message="正在核对原订单")
             task.thread = threading.Thread(target=lambda: self._run_task_worker(task, lambda: self._resume_order_worker(task, pending)), daemon=True)
             task.thread.start()
@@ -1656,10 +1692,14 @@ class RailWatchBridge:
         intent = OrderIntent.from_dict(pending["intent"])
         try:
             with self._driver_lock:
+                if task.cancel.is_set():
+                    return
                 driver = self._ensure_driver()
-                driver.set_page_load_timeout(15)
-                driver.set_script_timeout(3)
+                if task.cancel.is_set():
+                    return
                 with guard_browser(driver, task, lambda: self._transition(task), call_lock=self._driver_call_lock):
+                    driver.set_page_load_timeout(15)
+                    driver.set_script_timeout(3)
                     page = OrderPage(driver, task.cancel.is_set, lambda seconds: self._task_wait(task, seconds),
                                      lambda stage, detail=None: self.order_journal.mark(task.run_id, stage, intent.intent_id, detail), log=self.log,
                                      trip_route=(task.config.get("from_station_cn", ""), task.config.get("to_station_cn", "")))
@@ -1945,7 +1985,8 @@ class RailWatchBridge:
 
     def _run_task_worker(self, task, worker):
         try:
-            worker()
+            if not task.cancel.is_set():
+                worker()
         finally:
             self._record_task_finished(task)
 
@@ -1972,9 +2013,9 @@ class RailWatchBridge:
                 terminal = task.status if task.status in ("human_action", "error", "hit", *STAGES.keys()) else "stopped"
                 self._transition(task, terminal)
 
-    def stop_monitor(self) -> dict:
+    def stop_monitor(self, *, through=None) -> dict:
         with self._task_lock:
-            if self.is_monitoring:
+            if self.is_monitoring and (through is None or self._task_sequence <= through):
                 self._task.cancel.set()
                 self._transition(self._task, "stopping")
             return self.emit_state()
@@ -1987,6 +2028,8 @@ class RailWatchBridge:
     FOCUS_BROWSER_LOCK_TIMEOUT_SECONDS = 5.0
 
     def focus_browser(self) -> dict:
+        if self._release_unknown or self._admission_closed:
+            raise RuntimeError("正在关闭浏览器或尚未确认资源释放。")
         message = "受控浏览器未打开，请先在系统设置中打开登录页。"
         if not self._driver_call_lock.acquire(timeout=self.FOCUS_BROWSER_LOCK_TIMEOUT_SECONDS):
             raise RuntimeError("受控浏览器正在执行核对或操作，请稍后再试。")
@@ -2031,6 +2074,7 @@ class RailWatchBridge:
                 self.emit_state(replace(self.state, login_ready=False, query_ready=False))
                 error = self._dispose_driver(driver)
                 if error is not None and not is_session_lost(error):
+                    self._release_unknown = True
                     raise error
                 if error is not None:
                     self.log("浏览器窗口已被关闭，残留会话已释放。", "WARN")
@@ -2510,6 +2554,8 @@ class RailWatchBridge:
                 if task.cancel.is_set():
                     return
                 driver = self._ensure_driver()
+                if task.cancel.is_set():
+                    return
                 auto_rehearsal = (config.get("timer_enabled") and task.target_timestamp
                                   and task.target_timestamp - time.time() > 900
                                   and not (maintenance_sleep and maintenance_resume_timestamp(time.time()) is not None)

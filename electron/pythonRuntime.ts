@@ -30,6 +30,7 @@ export type RuntimeExitInfo = {
 
 export type RequestOptions = {
   timeoutMs?: number;
+  onRequest?: (id: string, isCurrent: () => boolean) => void;
 };
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
@@ -323,6 +324,8 @@ export class RailWatchPythonRuntimeClient extends EventEmitter {
     const timeoutMs =
       options.timeoutMs ?? (LONG_RUNNING_COMMANDS.has(command) ? LONG_RUNNING_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS);
     const id = String(this.nextId++);
+    const child = this.child;
+    options.onRequest?.(id, () => this.child === child);
     // A slow but active driver download can legitimately exceed ten minutes.
     // Only default environment requests use an inactivity timeout; an explicit
     // caller deadline and every other command retain their fixed deadlines.

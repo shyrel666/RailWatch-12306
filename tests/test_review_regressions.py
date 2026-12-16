@@ -10,11 +10,17 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from railwatch_bridge import RailWatchBridge
+from railwatch_config_contract import default_config, validate_config
 from railwatch_order_page import OrderPage
 from railwatch_orders import OrderIntent, OrderJournal, OrderResult
 from railwatch_run_review import build_run_review
 from railwatch_runtime import RailWatchRuntime
 from railwatch_system import inspect_data_dir
+from railwatch_task import MonitorTask
+from scripts.keychain_isolation import isolate_system_keychain
+
+setUpModule = isolate_system_keychain
 
 
 class ReviewOrderTests(unittest.TestCase):
@@ -65,6 +71,137 @@ class ReviewOrderTests(unittest.TestCase):
 
 
 class ReviewRuntimeTests(unittest.TestCase):
+    def runtime_with_storage(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.bridge = RailWatchBridge(directory)
+        self.responses = []
+        self.runtime = RailWatchRuntime(bridge=self.bridge, writer=self.responses.append)
+        self.addCleanup(self.runtime.shutdown)
+
+    def send(self, key, command, **payload):
+        return self.runtime.handle_line(json.dumps({"id": key, "command": command, "payload": payload}))
+
+    def reply(self, key):
+        response, = [item for item in self.responses if item["id"] == key]
+        return response
+
+    def block_readers(self, release):
+        entered = threading.Barrier(5)
+
+        def slow_load():
+            entered.wait(5)
+            self.assertTrue(release.wait(5))
+            return {}
+
+        self.bridge.load_config = slow_load
+        loads = [self.send(f"read-{i}", "loadConfig") for i in range(4)]
+        entered.wait(5)
+        return loads
+
+    def test_stop_revokes_queued_start_before_task_creation(self):
+        self.runtime_with_storage()
+        release = threading.Event()
+        browser = Mock()
+        self.bridge._monitor_worker = lambda config, task: browser()
+        with patch("railwatch_bridge.MonitorTask", wraps=MonitorTask) as factory:
+            try:
+                loads = self.block_readers(release)
+                old = self.send("old", "startMonitor", config=default_config(), confirmed=True)
+                self.send("stop", "stopMonitor").result(timeout=2)
+                self.assertTrue(self.reply("stop")["ok"])
+                self.assertFalse(old.done())
+            finally:
+                release.set()
+            for future in [*loads, old]:
+                future.result(timeout=3)
+            if self.bridge._task:
+                self.assertTrue(self.bridge._task.done.wait(2))
+            self.assertEqual((len(self.responses), factory.call_count, browser.call_count), (6, 0, 0))
+            self.assertFalse(self.reply("old")["ok"])
+            self.send("new", "startMonitor", config=default_config(), confirmed=True).result(timeout=3)
+            self.assertTrue(self.reply("new")["ok"])
+            self.assertTrue(self.bridge._task.done.wait(2))
+            self.assertEqual((factory.call_count, browser.call_count), (1, 1))
+
+    def test_install_cannot_overtake_writes(self):
+        for case in ("running", "bundle-queue", "draft-queue", "failure"):
+            with self.subTest(case=case):
+                self.runtime_with_storage()
+                entered, release = threading.Event(), threading.Event()
+                installer = Mock()
+                written = []
+
+                def block():
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+
+                def save(config, *args):
+                    if case in ("running", "failure"):
+                        block()
+                    if case == "failure":
+                        raise OSError("disk full")
+                    written.append("saved")
+                    return {}
+
+                self.bridge.save_config = self.bridge.save_trip_draft = save
+                self.bridge.save_trip_preset = lambda *args: block()
+                blockers = []
+                try:
+                    if case == "draft-queue":
+                        blockers = self.block_readers(release)
+                    if case == "bundle-queue":
+                        blockers = [self.send("first", "saveTripPreset")]
+                    write = self.send("write", "saveTripDraft" if case == "draft-queue" else "saveConfig")
+                    if case != "draft-queue":
+                        self.assertTrue(entered.wait(3))
+                    prepare = self.send("prepare", "prepareShutdown", purpose="install", timeoutMs=100)
+                    if case == "failure":
+                        release.set()
+                    prepare.result(timeout=3)
+                    reply = self.reply("prepare")
+                    ready = reply["ok"] and reply["result"]["ready"]
+                    if ready:
+                        installer()
+                    if case != "failure":
+                        self.assertFalse(write.done())
+                    self.assertEqual((written, ready, installer.call_count), ([], False, 0))
+                finally:
+                    release.set()
+                    self.runtime.shutdown()
+                for future in [*blockers, write]:
+                    future.result(timeout=2)
+                self.assertEqual(self.reply("write")["ok"], case != "failure")
+                self.assertEqual(written, [] if case == "failure" else ["saved"])
+
+    def test_install_drains_an_accepted_config_to_disk_before_ready(self):
+        self.runtime_with_storage()
+        manager = self.bridge.config_manager
+        save = manager.save
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked(config):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return save(config)
+
+        with patch.object(manager, "save", blocked):
+            try:
+                write = self.send("write", "saveConfig", config={**default_config(), "train_code": "G101"})
+                self.assertTrue(entered.wait(3))
+                prepare = self.send("prepare", "prepareShutdown", purpose="install")
+                self.send("later", "saveConfig", config=default_config()).result(timeout=2)
+                self.assertFalse(self.reply("later")["ok"])
+                self.assertFalse(Path(manager.config_path).exists())
+            finally:
+                release.set()
+            write.result(timeout=3)
+            prepare.result(timeout=3)
+        self.assertEqual([r["id"] for r in self.responses], ["later", "write", "prepare"])
+        self.assertTrue(self.reply("write")["ok"])
+        self.assertTrue(self.reply("prepare")["result"]["ready"])
+        self.assertEqual(manager.load().to_dict()["train_code"], "G101")
+        self.assertEqual(self.runtime._pending, {})
+
     def test_cancellation_and_shutdown_bypass_saturated_ordinary_workers(self):
         entered = threading.Barrier(5)
         release = threading.Event()
@@ -77,7 +214,7 @@ class ReviewRuntimeTests(unittest.TestCase):
             return {"items": []}
 
         bridge.load_config.side_effect = slow_load
-        bridge.stop_monitor.side_effect = lambda: cancelled.set() or {"monitoring": False}
+        bridge.stop_monitor.side_effect = lambda **_: cancelled.set() or {"monitoring": False}
         bridge.cancel_rehearsal.return_value = {"cancelled": True}
         bridge.system_resumed.return_value = {}
         bridge.prepare_shutdown.return_value = {"ready": True}
@@ -96,10 +233,172 @@ class ReviewRuntimeTests(unittest.TestCase):
             self.assertTrue(all(not future.done() for future in loads))
             bridge.cancel_rehearsal.assert_called_once()
             bridge.system_resumed.assert_called_once()
-            bridge.prepare_shutdown.assert_called_once_with("quit")
+            bridge.prepare_shutdown.assert_called_once()
+            self.assertEqual(bridge.prepare_shutdown.call_args.args, ("quit",))
         finally:
             release.set()
             runtime.shutdown()
+
+    def test_stop_during_publication_and_delayed_stop_after_new_start(self):
+        self.runtime_with_storage()
+        worker = self.bridge._monitor_worker = Mock()
+        entered, release = threading.Event(), threading.Event()
+
+        def mark(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+
+        with patch.object(self.bridge.order_journal, "mark", mark):
+            try:
+                old = self.send("old", "startMonitor", config=default_config(), confirmed=True)
+                self.assertTrue(entered.wait(3))
+                stop = self.send("stop", "stopMonitor")
+            finally:
+                release.set()
+            old.result(timeout=3)
+            stop.result(timeout=3)
+        self.assertFalse(self.reply("old")["ok"])
+        worker.assert_not_called()
+
+        unblock_control, finish_task = threading.Event(), threading.Event()
+        running = threading.Event()
+        worker.side_effect = lambda *_: running.set() or finish_task.wait(5)
+        blocked = self.runtime._control_executor.submit(unblock_control.wait, 5)
+        try:
+            late = self.send("late", "stopMonitor")
+            self.send("new", "startMonitor", config=default_config(), confirmed=True).result(timeout=3)
+            self.assertTrue(self.reply("new")["ok"])
+            task = self.bridge._task
+            self.assertTrue(running.wait(3))
+            unblock_control.set()
+            blocked.result(timeout=2)
+            late.result(timeout=2)
+            self.assertFalse(task.cancel.is_set())
+            self.send("stop-new", "stopMonitor").result(timeout=2)
+            self.assertTrue(task.cancel.is_set())
+            self.assertFalse(task.done.is_set())
+            self.send("busy", "startMonitor", config=default_config(), confirmed=True).result(timeout=3)
+            self.assertFalse(self.reply("busy")["ok"])
+        finally:
+            unblock_control.set()
+            finish_task.set()
+            if self.bridge._task:
+                self.assertTrue(self.bridge._task.done.wait(3))
+
+    def test_stop_scopes_cover_reconciliation_but_leave_rehearsal_independent(self):
+        for cancel in ("stopMonitor", "cancelRehearsal"):
+            with self.subTest(cancel=cancel):
+                self.runtime_with_storage()
+                self.bridge.continue_order = Mock(return_value={})
+                self.bridge.rehearse = Mock(return_value={})
+                release = threading.Event()
+                try:
+                    loads = self.block_readers(release)
+                    check = self.send("check", "continueOrder")
+                    rehearsal = self.send("rehearsal", "rehearse")
+                    self.send("stop", cancel).result(timeout=2)
+                finally:
+                    release.set()
+                for future in [*loads, check, rehearsal]:
+                    future.result(timeout=3)
+                self.assertEqual(self.bridge.continue_order.call_count, int(cancel == "cancelRehearsal"))
+                self.assertEqual(self.bridge.rehearse.call_count, int(cancel == "stopMonitor"))
+
+    def test_stop_between_validation_and_ownership_covers_both_other_starts(self):
+        for start, stop, target, factory in (
+            ("continueOrder", "stopMonitor", "MonitorTask", MonitorTask),
+            ("rehearse", "cancelRehearsal", "validate_config", validate_config),
+        ):
+            with self.subTest(start=start):
+                self.runtime_with_storage()
+                waiting, release = threading.Event(), threading.Event()
+                browser = Mock()
+                self.bridge._run_rehearsal = self.bridge._resume_order_worker = browser
+                if start == "continueOrder":
+                    self.bridge.order_journal.begin("pending", OrderIntent(
+                        "regular", "G1", "2026-09-24", "北京", "上海", "二等座", ("测试甲",)), {})
+
+                def delayed(*args):
+                    result = factory(*args)
+                    waiting.set()
+                    self.assertTrue(release.wait(5))
+                    return result
+
+                with patch("railwatch_bridge." + target, delayed):
+                    try:
+                        work = self.send("start", start, config=default_config())
+                        self.assertTrue(waiting.wait(3))
+                        cancel = self.send("stop", stop)
+                    finally:
+                        release.set()
+                    work.result(timeout=3)
+                    cancel.result(timeout=3)
+                self.assertTrue(self.reply("stop")["ok"])
+                self.assertEqual(self.reply("start")["error"]["class"], "CancelledError")
+                self.assertEqual(self.bridge.task_activity()["state"], "idle")
+                browser.assert_not_called()
+
+    def test_prepare_cancellation_is_bound_to_its_own_id(self):
+        self.runtime_with_storage()
+        entered, release = threading.Event(), threading.Event()
+        self.bridge.save_config = lambda _: entered.set() or release.wait(5)
+        try:
+            write = self.send("save", "saveConfig")
+            self.assertTrue(entered.wait(2))
+            old = self.send("p1", "prepareShutdown", purpose="install")
+            self.send("rejected", "saveTripDraft").result(timeout=2)
+            self.assertFalse(self.reply("rejected")["ok"])
+            self.send("cancel", "cancelShutdown", prepareRequestId="p1").result(timeout=2)
+            old.result(timeout=2)
+            self.assertTrue(self.reply("cancel")["result"]["resumed"])
+            self.assertFalse(self.reply("p1")["result"]["ready"])
+        finally:
+            release.set()
+        write.result(timeout=3)
+        self.send("p2", "prepareShutdown", purpose="install").result(timeout=3)
+        self.assertTrue(self.reply("p2")["result"]["ready"])
+        for name, payload in (("missing", {}), ("stale", {"prepareRequestId": "p1"})):
+            self.send(name, "cancelShutdown", **payload).result(timeout=2)
+            self.assertFalse(self.reply(name)["result"]["resumed"])
+            self.assertTrue(self.bridge._admission_closed)
+        self.send("current", "cancelShutdown", prepareRequestId="p2").result(timeout=2)
+        self.assertTrue(self.reply("current")["result"]["resumed"])
+        self.assertFalse(self.bridge._admission_closed)
+        self.assertEqual(self.runtime._pending, {})
+
+    def test_failed_submit_and_cancelled_future_each_release_once(self):
+        self.runtime_with_storage()
+        with patch.object(self.runtime._trip_bundle_executor, "submit", side_effect=RuntimeError("closed")):
+            self.send("failed", "saveConfig").result(timeout=2)
+        release = threading.Event()
+        try:
+            loads = self.block_readers(release)
+            cancelled = self.send("queued", "saveTripDraft")
+            self.assertTrue(cancelled.cancel())
+        finally:
+            release.set()
+        for future in loads:
+            future.result(timeout=3)
+        self.assertFalse(self.reply("failed")["ok"])
+        self.assertFalse(self.reply("queued")["ok"])
+        self.assertEqual(self.runtime._pending, {})
+
+    def test_clear_and_install_do_not_overtake_queued_station_cache_writes(self):
+        self.runtime_with_storage()
+        release = threading.Event()
+        self.bridge.search_stations = Mock(return_value={})
+        blocker = self.runtime._station_executor.submit(release.wait, 5)
+        try:
+            write = self.send("cache", "searchStations", query="北")
+            self.send("clear", "clearLocalData").result(timeout=2)
+            self.assertFalse(self.reply("clear")["ok"])
+            self.send("prepare", "prepareShutdown", purpose="install", timeoutMs=100).result(timeout=2)
+            self.assertFalse(self.reply("prepare")["result"]["ready"])
+        finally:
+            release.set()
+        blocker.result(timeout=2)
+        write.result(timeout=2)
+        self.assertTrue(self.reply("cache")["ok"])
 
 
 class ReviewEventOrderingTests(unittest.TestCase):

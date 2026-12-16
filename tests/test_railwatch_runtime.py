@@ -62,7 +62,7 @@ class RailWatchRuntimeTests(unittest.TestCase):
 
         def blocked_save(*args):
             save_started.set()
-            release_save.wait()
+            self.assertTrue(release_save.wait(5))
             return save_trip_preset(*args)
 
         def submit(request_id, command, payload):
@@ -81,13 +81,17 @@ class RailWatchRuntimeTests(unittest.TestCase):
                 # With the old shared pool, its only idle worker completed the import before this request.
                 submit("history", "orderHistory", {}).result(timeout=5)
                 import_waited_for_save = not later_import.done()
+                prepare = submit("prepare", "prepareShutdown", {"purpose": "install"})
             finally:
                 release_save.set()
             older_save.result(timeout=5)
             later_import.result(timeout=5)
+            prepare.result(timeout=5)
 
         self.assertEqual({reply["id"]: reply["ok"] for reply in responses},
-                         {"history": True, "save": True, "import": True})
+                         {"history": True, "save": True, "import": True, "prepare": True})
+        self.assertEqual([r["id"] for r in responses], ["history", "save", "import", "prepare"])
+        self.assertTrue(responses[-1]["result"]["ready"])
         self.assertTrue(import_waited_for_save)
         item, = bridge.load_trip_presets()["items"]
         self.assertEqual((item["id"], item["config"]["train_code"]), (preset_id, "G3"))
@@ -98,6 +102,10 @@ class RailWatchRuntimeTests(unittest.TestCase):
         self.assertEqual(len(renderer), len(set(renderer)))
         # A repeated key in the dict literal would silently replace the earlier handler.
         self.assertEqual(len(dispatched), len(set(dispatched)))
+        groups = (railwatch_runtime.START_COMMANDS, railwatch_runtime.CONTROL_COMMANDS,
+                  railwatch_runtime.WRITE_COMMANDS, railwatch_runtime.MAINTENANCE_COMMANDS,
+                  railwatch_runtime.READ_COMMANDS)
+        self.assertCountEqual(dispatched, [name for group in groups for name in group])
         self.assertEqual(set(renderer) - set(dispatched), MAIN_PROCESS_ONLY)
         self.assertEqual(set(dispatched) - set(renderer), SENT_BY_MAIN_PROCESS)
         main = (ROOT / "electron" / "main.ts").read_text(encoding="utf-8")
