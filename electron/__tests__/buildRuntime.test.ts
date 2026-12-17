@@ -231,3 +231,13 @@ describe("toolchain versions have one source", () => {
     expect(manifest.devDependencies["@types/node"]).toMatch(new RegExp(`^\\^${major}\\.`));
   });
 });
+
+describe("frozen runtime contents", () => {
+  test("the spec checks platform backends and filters both PyInstaller collections", () => {
+    const spec = read("RailWatch_runtime.spec");
+    expect(spec).toContain("a.datas =");
+    expect(spec).toContain("a.binaries =");
+    expect(spec).toContain('required_lazy_selenium.update');
+    expect(spec).toContain("win32crypt.pyd");
+  });
+});

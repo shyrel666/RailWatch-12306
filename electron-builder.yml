@@ -6,6 +6,7 @@ publish:
   repo: RailWatch-12306
 directories:
   output: release
+afterPack: scripts/check-package.cjs
 files:
   - dist/**/*
   - dist-electron/**/*

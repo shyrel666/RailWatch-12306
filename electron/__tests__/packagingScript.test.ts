@@ -55,3 +55,35 @@ describe("local macOS packaging script", () => {
     expect(script).toContain('node scripts/verify-update-metadata.mjs --version "$PACKAGE_VERSION" --arch "$ARCH" release/latest-mac.yml');
   });
 });
+
+describe("packaged application contents", () => {
+  test("only the updater is an external runtime dependency", async () => {
+    const manifest = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
+    expect(Object.keys(manifest.dependencies)).toEqual(["electron-updater"]);
+    for (const name of ["react", "react-dom", "zustand", "antd", "lucide-react"]) {
+      expect(manifest.devDependencies[name]).toBeTruthy();
+    }
+  });
+
+  test("afterPack rejects incomplete apps and unexpected dependencies or managers", async () => {
+    const config = await readFile(new URL("../../electron-builder.yml", import.meta.url), "utf8");
+    expect(config).toContain("afterPack: scripts/check-package.cjs");
+    const { checkContents } = await import("../../scripts/check-package.cjs");
+    const app = ["dist/index.html", "dist-electron/main.js", "dist-electron/preload.js",
+      "node_modules/electron-updater/package.json"];
+    const common = ["LICENSE.chromedriver", "THIRD_PARTY_NOTICES.chromedriver",
+      ...["query_strategies", "date_strategies", "order_policies", "notification_channels", "train_codes", "idle_policies"]
+        .map(name => "railwatch_policies/" + name + ".json")];
+    const windows = [...common, "win32/win32crypt.pyd", "selenium/webdriver/common/windows/selenium-manager.exe"];
+    const mac = [...common, "selenium/webdriver/common/macos/selenium-manager"];
+    checkContents(app, windows, "win32");
+    checkContents(app, mac, "darwin");
+    for (const missing of app) expect(() => checkContents(app.filter(x => x !== missing), windows, "win32")).toThrow();
+    for (const missing of windows) expect(() => checkContents(app, windows.filter(x => x !== missing), "win32")).toThrow();
+    for (const name of ["antd", "react", "lucide-react", "zustand", "react-dom", "vite"]) {
+      expect(() => checkContents([...app, "node_modules/" + name + "/index.js"], windows, "win32")).toThrow();
+    }
+    expect(() => checkContents(app, [...windows, mac.at(-1)], "win32")).toThrow();
+    expect(() => checkContents(app, [...mac, "selenium/webdriver/common/linux/selenium-manager"], "darwin")).toThrow();
+  });
+});

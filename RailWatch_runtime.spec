@@ -68,9 +68,32 @@ required_lazy_selenium = {
     "selenium.webdriver.edge.options",
     "selenium.webdriver.firefox.options",
 }
+if IS_MACOS:
+    required_lazy_selenium.update({"keyring.backends.macOS", "keyring.backends.macOS.api"})
 missing = sorted(required_lazy_selenium - frozen_modules)
 if missing:
-    raise SystemExit(f"PyInstaller missed lazy-loaded selenium submodules: {missing}")
+    raise SystemExit(f"PyInstaller missed required lazy modules: {missing}")
+
+# The Selenium hook collects the entire wheel. Depending on the host, PyInstaller
+# classifies a manager as either data or an executable binary.
+manager = {"win32": "windows/selenium-manager.exe", "darwin": "macos/selenium-manager",
+           "linux": "linux/selenium-manager"}[sys.platform]
+manager_path = "selenium/webdriver/common/" + manager
+
+
+def for_target(entry):
+    name = entry[0].replace("\\", "/")
+    return not name.endswith(("/selenium-manager", "/selenium-manager.exe")) or name == manager_path
+
+
+a.datas = list(filter(for_target, a.datas))
+a.binaries = list(filter(for_target, a.binaries))
+collected = {name.replace("\\", "/") for name, *_ in a.datas + a.binaries}
+required = {manager_path, "LICENSE.chromedriver", "THIRD_PARTY_NOTICES.chromedriver"}
+if IS_WINDOWS:
+    required.add("win32/win32crypt.pyd")
+if required - collected:
+    raise SystemExit(f"Missing runtime resources: {sorted(required - collected)}")
 
 pyz = PYZ(a.pure)
 
