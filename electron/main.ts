@@ -96,7 +96,6 @@ let persistedWindowState: PersistedWindowState = {};
 let windowStateSaveTimer: NodeJS.Timeout | null = null;
 let splashBackgroundTimer: NodeJS.Timeout | null = null;
 let splashActive = true;
-let nativeThemeListenerBound = false;
 
 function clearSplashBackgroundTimer(): void {
   if (splashBackgroundTimer) {
@@ -635,10 +634,6 @@ function createWindow(): void {
     // Keep the native title bar dark alongside the #101113 startup animation until splash dismisses.
     nativeTheme.themeSource = "dark";
   }
-  if (!nativeThemeListenerBound && nativeTheme && typeof nativeTheme.on === "function") {
-    nativeThemeListenerBound = true;
-    nativeTheme.on("updated", syncWindowThemeBackground);
-  }
   const { displays, primaryWorkArea } = getWorkAreaDisplays();
   const layout = resolveWindowLayout(persistedWindowState, displays, primaryWorkArea);
   mainWindow = new BrowserWindow({
@@ -752,7 +747,9 @@ function createWindow(): void {
       event.preventDefault();
     }
   });
+}
 
+function bindRuntimeEvents(): void {
   pythonRuntime.on("event", (event: RuntimeEvent) => {
     if (event.event === "state") {
       const state = event.payload as { monitoring?: boolean; status_message?: string };
@@ -762,15 +759,16 @@ function createWindow(): void {
     }
     if (event.event === "notify" || event.event === "humanAction") {
       const payload = (event.payload ?? {}) as { priority?: string; title?: string; message?: string; train_code?: string; event_id?: string };
+      const window = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
       if (payload.priority === "urgent" && shouldShowUrgentEvent(payload.event_id)) {
-        showUrgentAlert(mainWindow, {
+        showUrgentAlert(window, {
           title: payload.title || "RailWatch 提醒",
           message: payload.message || "",
           train_code: payload.train_code,
           kind: event.event === "humanAction" ? "humanAction" : "notify",
         }, alertPreferences);
       } else if (payload.priority === "notice" && shouldShowUrgentEvent(payload.event_id)) {
-        showNoticeAlert(mainWindow, { title: payload.title || "RailWatch 提醒", message: payload.message || "" }, alertPreferences);
+        showNoticeAlert(window, { title: payload.title || "RailWatch 提醒", message: payload.message || "" }, alertPreferences);
       }
     }
     sendToRenderer("railwatch:event", event);
@@ -814,6 +812,8 @@ function createWindow(): void {
 
 app.whenReady().then(() => {
   if (!ownsInstance) return;
+  bindRuntimeEvents();
+  nativeTheme.on("updated", syncWindowThemeBackground);
   powerMonitor.on("resume", () => { void pythonRuntime.request("systemResumed").catch(() => undefined); });
   registerAlertIpcHandlers(isTrustedSender);
   createWindow();

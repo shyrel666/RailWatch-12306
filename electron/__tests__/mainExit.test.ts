@@ -6,7 +6,9 @@ import { beforeEach, expect, test, vi } from "vitest";
 
 const harness = vi.hoisted(() => ({
   listeners: new Map<string, (...args: any[]) => void>(),
-  runtimeListeners: new Map<string, (...args: any[]) => void>(),
+  runtimeListeners: new Map<string, Array<(...args: any[]) => void>>(),
+  windows: [] as Array<{ destroyed: boolean }>,
+  urgent: vi.fn(), notice: vi.fn(), startWake: vi.fn(() => 42), stopWake: vi.fn(),
   quit: vi.fn(), request: vi.fn(), stop: vi.fn(), forceStop: vi.fn(),
   confirmDialog: vi.fn(), cleanupAlert: vi.fn(), cancelConfirmations: vi.fn(),
   ready: undefined as undefined | (() => void),
@@ -52,14 +54,15 @@ vi.mock("electron", () => ({
   ipcMain: { on: (name: string, listener: (...args: any[]) => void) => harness.ipcListeners.set(name, listener),
     handle: (name: string, listener: (...args: any[]) => any) => harness.ipcHandlers.set(name, listener) },
   BrowserWindow: class {
-    constructor(options: unknown) { harness.windowOptions = options; }
+    destroyed = false;
+    constructor(options: unknown) { harness.windows.push(this); harness.windowOptions = options; }
     webContents = { on: (name: string, listener: (...args: any[]) => void) => harness.webListeners.set(name, listener),
-      isLoading: () => false, setWindowOpenHandler: vi.fn(), send: harness.send };
+      isLoading: () => false, setWindowOpenHandler: vi.fn(), send: (...args: any[]) => { expect(this.destroyed).toBe(false); harness.send(...args); } };
     on = (name: string, listener: (...args: any[]) => void) => harness.windowListeners.set(name, listener);
     loadURL = (url: string) => { harness.rendererUrl = url; return harness.loadFailure ? Promise.reject(harness.loadFailure) : Promise.resolve(); }; hide = harness.hide; show = harness.show;
     reload = harness.reload;
     setEnabled = harness.setEnabled;
-    isDestroyed = () => false; isMinimized = () => false;
+    isDestroyed = () => this.destroyed; isMinimized = () => false;
     isVisible = () => harness.visible;
     isMaximized = () => harness.maximized;
     maximize = harness.maximize;
@@ -92,7 +95,7 @@ vi.mock("electron", () => ({
       harness.trayInstances.push(this);
     }
   },
-  powerMonitor: { on: vi.fn() }, powerSaveBlocker: {}, shell: { openPath: harness.openPath },
+  powerMonitor: { on: vi.fn() }, powerSaveBlocker: { start: harness.startWake, stop: harness.stopWake }, shell: { openPath: harness.openPath },
   session: { defaultSession: { clearStorageData: harness.clearStorageData, clearCache: harness.clearCache } },
 }));
 vi.mock("node:fs/promises", async original => {
@@ -115,7 +118,11 @@ vi.mock("../pythonRuntime", () => ({
     }
     stop = harness.stop;
     forceStop = harness.forceStop;
-    on = (name: string, listener: (...args: any[]) => void) => harness.runtimeListeners.set(name, listener);
+    on = (name: string, listener: (...args: any[]) => void) => {
+      const callbacks = harness.runtimeListeners.get(name) ?? [];
+      callbacks.push(listener);
+      harness.runtimeListeners.set(name, callbacks);
+    };
   },
 }));
 vi.mock("../updateManager", () => ({ createUpdateManager: (options: unknown) => {
@@ -123,7 +130,7 @@ vi.mock("../updateManager", () => ({ createUpdateManager: (options: unknown) => 
   return { installUpdate: harness.installUpdate, getState: harness.updateState, discardDownload: harness.discardDownload };
 }, shouldEnableAutoUpdate: vi.fn() }));
 vi.mock("../alertManager", () => ({ cleanupUrgentAlert: harness.cleanupAlert,
-  registerAlertIpcHandlers: vi.fn(), showUrgentAlert: vi.fn(), stopUrgentAlertLoop: vi.fn(),
+  registerAlertIpcHandlers: vi.fn(), showUrgentAlert: harness.urgent, showNoticeAlert: harness.notice, stopUrgentAlertLoop: vi.fn(),
   previewAlertSound: harness.previewSound, stopAlertSoundPreview: harness.stopPreview,
   updateUrgentAlertSound: harness.updateSound, validateImportedAlertSound: harness.validateSound }));
 vi.mock("../alertSoundFiles", async (original) => ({
@@ -151,6 +158,7 @@ beforeEach(async () => {
   vi.unstubAllGlobals();
   for (const key of Object.keys(harness.autoUpdater)) delete harness.autoUpdater[key];
   harness.listeners.clear();
+  harness.windows = [];
   harness.runtimeListeners.clear();
   harness.windowListeners.clear();
   harness.webListeners.clear();
@@ -542,7 +550,7 @@ test.each(["save", "prepare", "exit", "uac"])("install handles a late edit or ru
   if (phase === "uac") harness.installUpdate.mockReturnValue(gate.promise);
   const pending = installUpdate();
   await turn();
-  if (phase === "exit") harness.runtimeListeners.get("exit")!();
+  if (phase === "exit") emitRuntime("exit");
   else stage(2, "G2");
   gate.resolve(false);
   const result = await pending;
@@ -1397,4 +1405,59 @@ test("clearLocalData deletes the downloaded installer and tells the updater it i
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+function emitRuntime(name: string, ...args: unknown[]) {
+  for (const callback of harness.runtimeListeners.get(name) ?? []) callback(...args);
+}
+
+test("runtime subscriptions survive 50 window replacements, reloads and child restarts", async () => {
+  const counts = () => ["event", "stderr", "runtimeError", "unavailable", "exit", "restarted"]
+    .map(name => harness.runtimeListeners.get(name)?.length);
+  harness.request.mockImplementation(async () => {
+    expect(counts()).toEqual([1, 1, 1, 1, 1, 1]);
+    return { close_to_tray: true };
+  });
+  harness.confirmDialog.mockResolvedValue(true);
+  harness.ready!();
+  const initial = counts();
+  expect(initial).toEqual([1, 1, 1, 1, 1, 1]);
+  harness.windowListeners.get("close")!({ preventDefault: vi.fn() });
+  await new Promise(resolve => setImmediate(resolve));
+  const [tray] = harness.trayInstances;
+  for (let i = 1; i <= 50; ++i) {
+    harness.windows.at(-1)!.destroyed = true;
+    harness.windowListeners.get("closed")!();
+    harness.send.mockClear();
+    emitRuntime("event", { event: "notify", payload: { priority: "notice", event_id: "hidden-" + i } });
+    expect(harness.notice).toHaveBeenCalledTimes(i);
+    expect(harness.notice.mock.lastCall?.[0]).toBeNull();
+    expect(harness.send).not.toHaveBeenCalled();
+    harness.listeners.get("activate")!();
+    expect(harness.windows).toHaveLength(i + 1);
+    expect(counts(), "window " + i).toEqual(initial);
+    harness.webListeners.get("did-start-loading")!();
+    harness.webListeners.get("dom-ready")!();
+    harness.send.mockClear();
+    tray.setToolTip.mockClear();
+    emitRuntime("event", { event: "state", payload: { monitoring: true } });
+    expect(harness.send).toHaveBeenCalledTimes(1);
+    expect(tray.setToolTip).toHaveBeenCalledTimes(1);
+    expect(harness.startWake).toHaveBeenCalledTimes(i);
+    for (const name of ["stderr", "runtimeError", "unavailable", "exit", "restarted"]) {
+      harness.send.mockClear();
+      emitRuntime(name, name === "stderr" ? "message" : new Error("offline"));
+      expect(harness.send).toHaveBeenCalledTimes(1);
+    }
+    expect(harness.stopWake).toHaveBeenCalledTimes(i);
+    for (const event_id of ["new-" + i, "new-" + i]) {
+      harness.send.mockClear();
+      emitRuntime("event", { event: "notify", payload: { priority: "urgent", event_id } });
+      expect(harness.send).toHaveBeenCalledTimes(1);
+      expect(harness.urgent).toHaveBeenCalledTimes(i);
+      expect(harness.urgent.mock.lastCall?.[0]).toBe(harness.windows.at(-1));
+    }
+    expect(counts()).toEqual(initial);
+  }
+  expect(harness.trayInstances).toHaveLength(1);
 });
