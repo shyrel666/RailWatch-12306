@@ -22,10 +22,17 @@ def main():
     with tempfile.TemporaryDirectory(prefix="railwatch-m3-") as directory:
         bridge = RailWatchBridge(directory)
         preferences = bridge.load_preferences()
-        runtime = bridge.get_runtime_info()
+        # Even probe=False schedules a background check. The UI fixture needs local state only.
+        from unittest.mock import patch
+        with patch.object(bridge, "_start_connectivity_probe"):
+            runtime = bridge.get_runtime_info(probe=False)
+        preferences["notification_settings"].update(server_chan_enabled=True, server_chan_key_configured=True)
         config = bridge.load_config()
         script = """
         const preferences = PREFS, runtime = RUNTIME, config = CONFIG;
+        window.testsSent = 0;
+        const delivery = Object.fromEntries(Object.keys(preferences.notification_settings)
+          .filter(k => k.endsWith('_enabled')).map(k => [k.slice(0,-8), {status:'disabled',sent_at:null}]));
         window.railwatch = {
           command: async (name, payload = {}) => {
             if (name === 'loadPreferences') return preferences;
@@ -35,8 +42,12 @@ def main():
               if (payload.theme) preferences.theme = payload.theme;
               return preferences;
             }
-            if (name === 'notificationStatus') return {};
-            if (name === 'testNotification') return {server_chan:{status:'disabled',sent_at:null},email:{status:'disabled',sent_at:null},wecom_webhook:{status:'disabled',sent_at:null}};
+            if (name === 'notificationStatus') return delivery;
+            if (name === 'testNotification') {
+              window.testsSent++;
+              delivery.server_chan.status = 'denied';
+              return delivery;
+            }
             if (name === 'getRuntimeInfo') return runtime;
             if (name === 'loadConfig') return config;
             if (name === 'loadTripState') return {saved_config:config,saved_at:Date.now()/1000,draft:{status:'missing',draft:null,warning:null}};
@@ -82,7 +93,9 @@ def main():
                     driver.save_screenshot(str(OUTPUT / f"notifications-top-{width}.png"))
                     assert driver.find_element("css selector", '[aria-label="循环声音"]').get_attribute("aria-checked") == "true"
                     driver.find_element("xpath", '//button[normalize-space()="发送测试通知"]').click()
-                    # Disabled channels show no delivery pill; the notice confirms the round trip.
+                    wait.until(lambda d: "授权被拒绝，未发送" in d.find_element("css selector", "#settings-notifications").text)
+                    assert driver.execute_script("return window.testsSent") == 1
+                    assert driver.find_element("css selector", '[aria-label="Server酱 SendKey"]').get_attribute("value") == ""
                     wait.until(lambda d: "测试已完成" in d.find_element("css selector", "#settings-notifications").text)
                     driver.save_screenshot(str(OUTPUT / f"notifications-{width}.png"))
                     severe = [item for item in driver.get_log("browser") if item.get("level") == "SEVERE" and "favicon.ico" not in item.get("message", "")]

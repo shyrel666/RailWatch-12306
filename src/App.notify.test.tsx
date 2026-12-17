@@ -66,3 +66,11 @@ test("a later notice replaces an earlier one", async () => {
   expect(await screen.findByText("起售提醒")).toBeTruthy();
   expect(screen.queryByText("12306 登录已失效")).toBeNull();
 });
+
+test("replayed notification IDs do not append duplicate alerts to the current page", async () => {
+  await act(async () => { render(<RailWatchApp />); });
+  for (const event_id of ["intent:payment", "intent:payment", "intent:urgent", "intent:urgent"]) {
+    act(() => emitBridgeEvent?.({ event: "notify", payload: { title: "待支付", message: "核对", priority: "urgent", event_id } }));
+  }
+  expect(railwatchStore.getState().notifications).toHaveLength(2);
+});

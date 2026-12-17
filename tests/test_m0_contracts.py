@@ -86,9 +86,11 @@ class PreferencePatchTests(unittest.TestCase):
             self.assertEqual(result["notification_settings"]["email_password"], "")
             self.assertTrue(result["notification_settings"]["email_password_configured"])
             self.request({"notification_settings": {"email_password": "", "email_password_configured": False}})
-            self.assertEqual(self.bridge.notification_service.settings["email_password"], "private-password")
+            self.assertTrue(self.bridge.load_preferences()["notification_settings"]["email_password_configured"])
+            self.assertEqual(self.bridge.notification_service.settings["email_password"], "")
             self.request({"notification_settings": {"desktop_urgent": False}})
-            self.assertEqual(self.bridge.notification_service.settings["email_password"], "private-password")
+            self.assertTrue(self.bridge.load_preferences()["notification_settings"]["email_password_configured"])
+            self.assertEqual(self.bridge.notification_service.settings["email_password"], "")
             result = self.request({"notification_settings": {"email_password": None}})
             self.assertFalse(result["notification_settings"]["email_password_configured"])
             self.assertEqual(self.bridge.notification_service.settings["email_password"], "")
@@ -152,7 +154,7 @@ class PreferencePatchTests(unittest.TestCase):
         store = self.bridge._secret_store
         with (patch.object(store, "write_all", side_effect=failure) if store is not None else
               patch("railwatch_bridge.protect_local_secret", side_effect=failure)):
-            with self.assertRaisesRegex(RuntimeError, "encryption failed"):
+            with self.assertRaisesRegex(RuntimeError, "钥匙串写入失败" if store else "encryption failed"):
                 self.bridge.save_preferences("light", {"email_password": "secret"}, close_to_tray=False)
         self.assertEqual(self.bridge.load_preferences(), before)
 

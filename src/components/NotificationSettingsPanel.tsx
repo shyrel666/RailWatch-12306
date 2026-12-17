@@ -34,7 +34,8 @@ const soundOptions: SoundOption[] = [
 ];
 const statusLabels: Record<string, string> = {
   success: "成功", failed: "失败", disabled: "已禁用", not_configured: "未配置", queued: "已排队",
-  queue_full: "队列已满", duplicate: "重复事件已跳过",
+  not_sent: "未发送", denied: "授权被拒绝，未发送", unknown: "送达不明，请自行核实",
+  cancelled: "设置已变更或正在退出，已停止发送", queue_full: "队列已满", duplicate: "重复事件已跳过",
 };
 
 /** Whether a channel still lacks a required value, counting unsaved edits. */
@@ -57,6 +58,8 @@ export function NotificationSettingsPanel({ isMac = false }: { isMac?: boolean }
   const [working, setWorking] = useState<"save" | "test" | "import" | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const previewSequence = useRef(0);
+  const statusSequence = useRef(0);
+  const [warning, setWarning] = useState("");
   const previewTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -73,18 +76,22 @@ export function NotificationSettingsPanel({ isMac = false }: { isMac?: boolean }
     ]).then(([preferences, delivery]) => {
       if (!alive) return;
       const loaded = preferences.notification_settings;
+      setWarning(preferences.notification_warning || "");
       setSettings(loaded); setStatus(delivery);
       setOpen(Object.fromEntries(channels.map(({ id }) => [id, loaded[`${id}_enabled`] === true && missingSetup(id, loaded, {})])));
     }).catch((cause) => { if (alive) setError(cause instanceof Error ? cause.message : "通知设置加载失败。"); });
     return () => { alive = false; };
   }, []);
   useEffect(() => {
-    if (!settings) return undefined;
+    if (!settings || working) return undefined;
     const timer = window.setInterval(() => {
-      void railwatchApi.command<Record<string, Delivery>>("notificationStatus").then(setStatus).catch(() => undefined);
+      const sequence = ++statusSequence.current;
+      void railwatchApi.command<Record<string, Delivery>>("notificationStatus").then(delivery => {
+        if (sequence === statusSequence.current) setStatus(delivery);
+      }).catch(() => undefined);
     }, 5000);
-    return () => window.clearInterval(timer);
-  }, [settings]);
+    return () => { statusSequence.current++; window.clearInterval(timer); };
+  }, [settings, working]);
 
   const value = <K extends keyof NotificationSettings>(field: K): NotificationSettings[K] | undefined =>
     (field in patch ? patch[field as keyof NotificationSettingsPatch] : settings?.[field]) as NotificationSettings[K] | undefined;
@@ -138,6 +145,7 @@ export function NotificationSettingsPanel({ isMac = false }: { isMac?: boolean }
     setWorking("save"); setError("");
     try {
       const result = await railwatchApi.command<RailWatchPreferences>("savePreferences", { notification_settings: patch });
+      setStatus({}); setWarning(result.notification_warning || "");
       setSettings(result.notification_settings); setPatch({}); setNotice("通知设置已保存。");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "通知设置保存失败。"); }
     finally { setWorking(null); }
@@ -191,7 +199,7 @@ export function NotificationSettingsPanel({ isMac = false }: { isMac?: boolean }
   };
   const deliveryLamp = (channel: Channel) => {
     const state = status[channel]?.status;
-    return state === "success" ? "go" : state === "failed" || state === "queue_full" ? "stop" : state === "queued" ? "wait" : "idle";
+    return state === "success" ? "go" : ["failed", "queue_full", "denied", "unknown", "not_sent"].includes(state) ? "stop" : state === "queued" ? "wait" : "idle";
   };
   const channelCard = (channel: Channel, Icon: LucideIcon, detail: string, body: ReactNode) => {
     const field = `${channel}_enabled` as const;
@@ -320,6 +328,7 @@ export function NotificationSettingsPanel({ isMac = false }: { isMac?: boolean }
         </tr>)}</tbody>
       </table>
     </div> : <p className="channel-matrix-empty">开启外部渠道后，在这里选择各渠道推送哪些事件。</p>}
+    {warning && <p role="alert" className="settings-error">{warning}</p>}
     {error && <p role="alert" className="settings-error">{error}</p>}{notice && <p role="status" className="settings-notice">{notice}</p>}
     <div className={"notify-footer" + (pending ? " dirty" : "")}>
       <div><strong>{pending ? "有未保存的修改" : "试发通知"}</strong><p>{pending ? "保存后即可试发。" : "试发固定内容，不含乘客或行程信息。"}</p></div>

@@ -91,6 +91,7 @@ export type RailWatchPreferences = {
   maintenance_sleep?: boolean;
   sale_reminder_lead_minutes?: number;
   notification_settings: NotificationSettings;
+  notification_warning?: string;
 };
 
 /** Existing savePreferences command accepts a partial update, not a replacement. */

@@ -175,6 +175,7 @@ function RailWatchAppContent({ appearance }: RailWatchAppContentProps) {
     return () => { alive = false; };
   }, []);
 
+  const displayedAlerts = useRef(new Set<string>());
   const applyEvent = useCallback(
     (event: BridgeEvent) => {
       const state = railwatchStore.getState();
@@ -185,6 +186,16 @@ function RailWatchAppContent({ appearance }: RailWatchAppContentProps) {
         owner !== state.status.task?.run_id
       )
         return;
+      // IPC still delivers each emission. Do not reopen or append an alert on replay.
+      if (event.event === "notify" || event.event === "humanAction") {
+        const id = (event.payload as { event_id?: string })?.event_id;
+        if (typeof id === "string" && id) {
+          const seen = displayedAlerts.current;
+          if (seen.has(id)) return;
+          if (seen.size >= 512) seen.delete(seen.values().next().value!);
+          seen.add(id);
+        }
+      }
       switch (event.event) {
         case "environmentProgress":
           state.applyEnvironmentProgress(event.payload as EnvironmentProgress);
@@ -386,6 +397,7 @@ function RailWatchAppContent({ appearance }: RailWatchAppContentProps) {
         } catch {
           /* The preferences file is authoritative. */
         }
+        displayedAlerts.current.clear();
         const result = value as { cleanup_pending?: boolean; warning?: string; remaining_paths?: string[] };
         await showThemedDialog({ kind: "info", title: result.cleanup_pending ? "部分旧文件尚未清除" : "本地数据已清除",
           content: result.cleanup_pending ? `${result.warning}${result.remaining_paths?.length ? `\n旧文件位置：\n${result.remaining_paths.join("\n")}` : ""}`

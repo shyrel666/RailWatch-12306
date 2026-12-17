@@ -95,7 +95,7 @@ def keychain_access_denied(exc: BaseException) -> bool:
 
 
 class MacSecretStore:
-    """Group each version in one keychain item so startup needs just one read."""
+    """Group each version in one item. Read it only during authorized use or rotation."""
 
     def __init__(self, backend=None, service: str = KEYCHAIN_SERVICE, account: str = KEYCHAIN_ACCOUNT):
         self._backend = backend

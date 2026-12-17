@@ -54,7 +54,8 @@ class RailWatchBridgeContractTests(unittest.TestCase):
         restored = RailWatchBridge(directory)
         self.addCleanup(restored.notification_service.close)
         settings = restored.notification_service.settings
-        self.assertEqual(settings["email_password"], "existing")
+        self.assertEqual(settings["email_password"], "")
+        self.assertEqual(restored._notification_credentials(["email_password"]), {"email_password": "existing"})
         self.assertTrue(settings["email_enabled"])
         self.assertFalse(settings["sound_loop"])
         self.assertEqual(settings["event_channels"]["hit"], ["email"])
@@ -83,14 +84,17 @@ class RailWatchBridgeContractTests(unittest.TestCase):
                 else:
                     bridge = RailWatchBridge(directory)
                     self.assertEqual(path.read_text(encoding="utf-8"), contents)
-                    self.assertTrue(any("请重新填写" in entry["message"] for entry in bridge.log_entries))
+                    if scenario == "invalid JSON":
+                        self.assertTrue(any("请重新填写" in entry["message"] for entry in bridge.log_entries))
+                    else:
+                        self.assertTrue(bridge.load_preferences()["notification_settings"]["email_password_configured"])
                 self.addCleanup(bridge.notification_service.close)
 
                 saved = bridge.save_preferences(notification_settings={"email_password": "replacement"})
                 self.assertTrue(saved["notification_settings"]["email_password_configured"])
                 restored = RailWatchBridge(directory)
                 self.addCleanup(restored.notification_service.close)
-                self.assertEqual(restored.notification_service.settings["email_password"], "replacement")
+                self.assertEqual(restored._notification_credentials(["email_password"])["email_password"], "replacement")
 
     @unittest.skipUnless(os.name == "nt", "DPAPI is available on Windows")
     def test_dpapi_prefixed_input_is_encrypted_even_when_it_looks_like_a_valid_blob(self):
@@ -112,7 +116,7 @@ class RailWatchBridgeContractTests(unittest.TestCase):
         restored.save_preferences(notification_settings={"email_password": "", "sound_loop": False})
         reloaded = RailWatchBridge(directory)
         for field, secret in secrets.items():
-            self.assertEqual(reloaded.notification_service.settings[field], secret)
+            self.assertEqual(reloaded._notification_credentials([field])[field], secret)
 
     @unittest.skipUnless(os.name == "nt", "DPAPI is available on Windows")
     def test_legacy_secret_migration_failure_preserves_settings_and_allows_startup(self):
@@ -146,7 +150,7 @@ class RailWatchBridgeContractTests(unittest.TestCase):
             with patch("win32crypt.CryptProtectData", side_effect=pywintypes.error(5, "CryptProtectData", "access denied")):
                 with self.assertRaisesRegex(RuntimeError, "密钥保护失败"):
                     bridge.save_preferences("dark", {"email_password": "new-secret"})
-            self.assertEqual(bridge.notification_service.settings["email_password"], "previous-secret")
+            self.assertEqual(bridge._notification_credentials(["email_password"])["email_password"], "previous-secret")
             with open(path, "rb") as handle:
                 self.assertEqual(handle.read(), previous)
 
@@ -161,17 +165,20 @@ class RailWatchBridgeContractTests(unittest.TestCase):
             original.order_journal.begin("test-run", intent, {})
             original.order_journal.record(intent, OrderResult("pending_payment", order_id="TEST123", evidence={"matched": True}))
             path = os.path.join(temp_dir, "notification_settings.json")
-            payload = {"email_enabled": True, "email_password": "dpapi:YWJj"}
+            payload = {"email_enabled": True, "email_password": "dpapi:YWJj", "email_user": "test",
+                       "email_smtp_host": "localhost", "email_to": "fixture"}
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle)
 
             restored = RailWatchBridge(data_dir=temp_dir)
-            self.assertFalse(restored.notification_service.settings["email_enabled"])
+            self.assertTrue(restored.notification_service.settings["email_enabled"])
+            with patch("railwatch_notify.smtplib.SMTP_SSL") as smtp:
+                self.assertEqual(restored.test_notification()["email"]["status"], "not_sent")
+                smtp.assert_not_called()
             self.assertEqual(restored.state.order["order_id"], "TEST123")
             self.assertTrue(restored.state.order["recovery_required"])
-            self.assertTrue(any(entry["level"] == "WARN" and "通知设置无法读取" in entry["message"]
-                                for entry in restored.log_entries))
-            self.assertFalse(restored.load_preferences()["notification_settings"]["email_password_configured"])
+            self.assertTrue(restored.load_preferences()["notification_settings"]["email_password_configured"])
+            self.assertNotIn("dpapi:", json.dumps(restored.log_entries))
             with open(path, encoding="utf-8") as handle:
                 self.assertEqual(json.load(handle), payload)
 
@@ -179,8 +186,8 @@ class RailWatchBridgeContractTests(unittest.TestCase):
         from railwatch_bridge import RailWatchBridge
         from railwatch_config_contract import NOTIFICATION_FIELDS, NOTIFICATION_SECRET_FIELDS
 
-        protect = lambda value, slot="": f"protected:{str(value)[::-1]}" if value else ""
-        unprotect = lambda value, slot="": str(value).removeprefix("protected:")[::-1]
+        protect = lambda value, slot="": f"dpapi:{str(value)[::-1]}" if value else ""
+        unprotect = lambda value, slot="": str(value).removeprefix("dpapi:")[::-1]
         # Every secret of the channel table, so a channel added later is covered without editing this test.
         secrets = {field: f"https://secret-{field}.example/hook" if NOTIFICATION_FIELDS[field].get("type") == "url"
                    else f"secret-{field}" for field in NOTIFICATION_SECRET_FIELDS}
@@ -205,12 +212,13 @@ class RailWatchBridgeContractTests(unittest.TestCase):
                     self.assertTrue(result["notification_settings"][f"{field}_configured"])
 
             bridge.save_preferences("dark", {"server_chan_key": ""})
-            self.assertEqual(bridge.notification_service.settings["server_chan_key"], secrets["server_chan_key"])
+            self.assertEqual(bridge.notification_service.settings["server_chan_key"], "")
             restored = RailWatchBridge(data_dir=temp_dir, event_callback=lambda event: None)
             loaded = restored.load_preferences()["notification_settings"]
             for field, value in secrets.items():
                 with self.subTest(field=field):
-                    self.assertEqual(restored.notification_service.settings[field], value)
+                    self.assertEqual(restored.notification_service.settings[field], "")
+                    self.assertEqual(restored._notification_credentials([field])[field], value)
                     self.assertEqual(loaded[field], "")
                     self.assertTrue(loaded[f"{field}_configured"])
 

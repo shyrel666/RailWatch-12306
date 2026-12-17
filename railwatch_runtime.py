@@ -127,6 +127,9 @@ class RailWatchRuntime:
                     self._shutdown_executor if command in ("prepareShutdown", "taskActivity") else
                     self._station_executor if command in STATION_COMMANDS else self._executor)
         sequence = None
+        # A user test waiting in the command queue must not inherit a replacement destination.
+        if command == "testNotification":
+            payload = {"request_id": request_id, "generation": self.bridge.notification_service.generation}
         try:
             with self._guard:
                 sequence = self._accept(request_id, command, payload)
@@ -221,6 +224,18 @@ class RailWatchRuntime:
             yield seq
 
     def _prepare_shutdown(self, purpose, update_mode=None):
+        # A test may itself be queued behind a write. Invalidate it before draining,
+        # outside the protocol guard. A successful prepare keeps the Bridge pause.
+        service = getattr(self.bridge, "notification_service", None)
+        if service is not None:
+            service.pause("drain")
+        try:
+            return self._drain_and_prepare(purpose, update_mode)
+        finally:
+            if service is not None:
+                service.resume("drain")
+
+    def _drain_and_prepare(self, purpose, update_mode):
         with self._guard:
             prep = self._preparation
             if prep is None or prep.cancelled:
@@ -353,7 +368,7 @@ class RailWatchRuntime:
                    if "maintenance_sleep" in payload else {}),
             ),
             "notificationStatus": lambda: self.bridge.notification_status(),
-            "testNotification": lambda: self.bridge.test_notification(),
+            "testNotification": lambda: self.bridge.test_notification(**payload),
             "syncServerTime": lambda: self.bridge.sync_server_time(),
         }
         if command not in handlers:
@@ -361,6 +376,9 @@ class RailWatchRuntime:
         return handlers[command]()
 
     def shutdown(self) -> None:
+        service = getattr(self.bridge, "notification_service", None)
+        if service is not None:
+            service.close()
         with self._guard:
             for scope in self._stopped:
                 self._stopped[scope] = self._sequence

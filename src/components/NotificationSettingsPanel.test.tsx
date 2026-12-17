@@ -226,3 +226,20 @@ test("macOS explains how to keep urgent notifications on screen, only while desk
   await screen.findByRole("switch", { name: "桌面通知" });
   expect(screen.queryByText(hint)).toBeNull();
 });
+
+test.each([
+  ["not_sent", "未发送"], ["denied", "授权被拒绝，未发送"],
+  ["cancelled", "设置已变更或正在退出，已停止发送"], ["unknown", "送达不明，请自行核实"],
+])("shows %s and cleanup warnings without exposing credentials", async (status, label) => {
+  vi.spyOn(railwatchApi, "command").mockImplementation(async name => {
+    if (name === "loadPreferences") return {
+      notification_warning: "钥匙串有残留，请重试。",
+      notification_settings: { server_chan_enabled: true, server_chan_key_configured: true, event_channels: {} },
+    } as never;
+    return { server_chan: { status, sent_at: null } } as never;
+  });
+  render(<NotificationSettingsPanel />);
+  expect(await screen.findByText(label)).toBeTruthy();
+  expect(screen.getByText("钥匙串有残留，请重试。")).toBeTruthy();
+  expect((screen.getByLabelText("Server酱 SendKey") as HTMLInputElement).value).toBe("");
+});

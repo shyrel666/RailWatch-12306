@@ -230,7 +230,7 @@ def check_alerts(settings, statuses, credentials_pending=False):
                       details=["请在系统钥匙串授权弹窗中选择“始终允许”。"],
                       fix=fix("系统设置", "settings-notifications", "检查提醒设置"))
     warnings = [key for key, fields in required.items() if settings.get(f"{key}_enabled") and
-                (not all(settings.get(field) for field in fields) or statuses.get(key, {}).get("status") in ("failed", "not_configured", "queue_full"))]
+                (not all(settings.get(field) or settings.get(field + "_configured") for field in fields) or statuses.get(key, {}).get("status") in ("failed", "not_configured", "queue_full", "denied", "not_sent", "unknown", "cancelled"))]
     enabled = any(settings.get(f"{key}_enabled") for key in required)
     return result("warn" if warnings else "pass", "提醒渠道配置不完整或最近发送失败" if warnings else
                   "提醒渠道已配置（未代表本次发送成功）" if enabled else "仅桌面提醒",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import smtplib
@@ -13,16 +14,26 @@ import urllib.request
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import ContextVar
 from email.mime.text import MIMEText
 from typing import Callable, Dict, Mapping, Optional
 
-from railwatch_config_contract import (NOTIFICATION_CHANNELS, NOTIFICATION_FIELDS, NOTIFICATION_REQUIRED_FIELDS,
-                                       https_url, merge_notification_settings, ntfy_endpoint, redact_sensitive_text)
+from railwatch_config_contract import (NOTIFICATION_CHANNELS, NOTIFICATION_CHANNEL_TABLE, NOTIFICATION_FIELDS,
+                                       NOTIFICATION_REQUIRED_FIELDS, NOTIFICATION_SECRET_FIELDS,
+                                       https_url, merge_notification_settings, ntfy_endpoint)
 
 CHANNELS = NOTIFICATION_CHANNELS
 CHANNEL_CAPACITY = 4  # One active send and at most three waiting, per channel.
 # Events that must reach the phone even when it is silenced; the rest are ordinary updates.
 URGENT_EVENTS = frozenset({"hit", "verification", "payment"})
+
+
+_authorized = ContextVar("notification_authorized", default=lambda: True)
+
+
+def _check_authorization():
+  if not _authorized.get()():
+    raise PermissionError("通知配置已变更。")
 
 
 class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
@@ -37,6 +48,7 @@ def _open_push_request(request: urllib.request.Request):
   if not https_url(request.full_url):
     raise ValueError("通知接口必须使用 HTTPS。")
   try:
+    _check_authorization()
     return _PUSH_OPENER.open(request, timeout=8)
   except urllib.error.HTTPError as exc:
     exc.close()
@@ -65,140 +77,191 @@ class NotificationService:
     self,
     settings: Optional[Mapping[str, object]] = None,
     log_callback: Optional[Callable[[str], None]] = None,
+    *,
+    credentials=None,
+    claim=None,
   ):
     self.settings = merge_notification_settings(settings)
-    self.log = log_callback or (lambda _message: None)
+    self._log = log_callback or (lambda _message: None)
+    self._credentials = credentials
+    self._claim = claim
+    self._generation = 0
+    self._pauses = set()
+    self._closed = False
     self._lock = threading.RLock()
     self._executors = {channel: ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"notify-{channel}")
                        for channel in CHANNELS}
     self._capacity = {channel: threading.BoundedSemaphore(CHANNEL_CAPACITY) for channel in CHANNELS}
-    self._seen: dict[tuple[str, str], float] = {}
-    self._pending: set[tuple[str, str]] = set()
+    self._seen = {}
+    self._pending = {}
     self._status: dict[str, dict] = {}
     self._status_sequence = {channel: 0 for channel in CHANNELS}
 
+  def log(self, message):
+    if _authorized.get()():
+      self._log(message)
+
+  @property
+  def generation(self):
+    with self._lock:
+      return self._generation
+
+  def pause(self, reason="shutdown"):
+    """Invalidate both queued jobs and late reads/replies, without waiting for I/O."""
+    with self._lock:
+      self._pauses.add(reason)
+      self._generation += 1
+      for future in list(self._pending.values()):
+        future.cancel()
+      for channel, result in self._status.items():
+        if result["status"] == "queued":
+          self._status[channel] = {"status": "cancelled", "sent_at": None}
+
+  def resume(self, reason="shutdown"):
+    with self._lock:
+      self._pauses.discard(reason)
+
   def close(self) -> None:
+    with self._lock:
+      self._closed = True
+      self.pause()
     for executor in self._executors.values():
-      executor.shutdown(wait=True)
+      executor.shutdown(wait=False, cancel_futures=True)
 
   def update_settings(self, settings: Optional[Mapping[str, object]] = None) -> None:
     with self._lock:
+      self.pause("update")
       self.settings = merge_notification_settings(settings)
+      self._status = {}
+      self.resume("update")
 
   def status(self) -> Dict[str, dict]:
     with self._lock:
       return {key: dict(value) for key, value in self._status.items()}
 
-  def _channel_state(self, channel: str, settings: dict) -> str:
-    enabled = settings.get(f"{channel}_enabled")
-    if not enabled:
+  def _channel_state(self, channel, event_type):
+    settings = self.settings
+    if not settings.get(f"{channel}_enabled") or (
+        event_type is not None and channel not in settings["event_channels"].get(event_type, [])):
       return "disabled"
     required = NOTIFICATION_REQUIRED_FIELDS[channel]
-    return "ready" if all(settings.get(field) for field in required) else "not_configured"
+    configured = all(settings.get(k) or (k in NOTIFICATION_SECRET_FIELDS and settings.get(k + "_configured"))
+                     for k in required)
+    return "ready" if configured else "not_configured"
 
-  def _deliver(self, channel: str, title: str, message: str, settings: dict, sequence=None, urgent=False) -> dict:
-    # Looked up on the instance at send time so tests can replace one channel's sender.
-    sender = getattr(self, f"_send_{channel}")
+  def _deliver(self, channel, title, message, event_type, event_key, generation, sequence, urgent):
+    def authorized():
+      with self._lock:
+        return (generation == self._generation and not self._pauses and not self._closed
+                and self._channel_state(channel, event_type) == "ready")
+
+    cancelled = {"status": "cancelled", "sent_at": None}
+    with self._lock:
+      if not authorized():
+        return cancelled
+      # Never hand a sender credentials belonging to another destination.
+      fields = NOTIFICATION_CHANNEL_TABLE["channels"][channel]["fields"]
+      settings = {field: self.settings[field] for field in fields}
+      needed = [k for k in fields if k in NOTIFICATION_SECRET_FIELDS and self.settings.get(k + "_configured")]
+    token = _authorized.set(authorized)
+    status, sent_at = "not_sent", None
     try:
-      ok = sender(title, message, settings, urgent)
-    except Exception:
-      ok = False
-      self.log(f"{channel} 通知失败，请检查渠道配置与网络。")
-    result = {"status": "success" if ok else "failed", "sent_at": time.time()}
-    with self._lock:
-      if sequence is None or self._status_sequence[channel] == sequence:
-        self._status[channel] = result
-    return result
-
-  def _submit(self, channel, title, message, settings, state, event_key=None, urgent=False):
-    """Admission and dedup share one lock; rejected sends never claim delivery."""
-    key = (channel, event_key) if event_key is not None else None
-    with self._lock:
-      now = time.monotonic()
-      self._seen = {key: at for key, at in self._seen.items() if now - at < 3600}
-      if state == "ready" and key is not None and (key in self._pending or key in self._seen):
-        return {"status": "duplicate", "sent_at": None}, None
-      sequence = self._status_sequence[channel] + 1
-      self._status_sequence[channel] = sequence
-      future = None
-      if state == "ready":
-        if not self._capacity[channel].acquire(blocking=False):
-          state = "queue_full"
+      # A durable claim records the single authorized attempt, never a delivery receipt.
+      # Even a crash before Main receives the alert must not prompt or resend on replay.
+      if self._claim and event_type and not self._claim(channel, event_type, event_key):
+        status = "duplicate"
+      else:
+        if needed and authorized():
+          settings.update(self._credentials(needed, authorized))
+        if not authorized():
+          return cancelled
+        if any(not settings.get(field) for field in needed):
+          status = "not_configured"
         else:
-          if key is not None:
-            self._pending.add(key)
-          try:
-            future = self._executors[channel].submit(self._deliver, channel, title, message, settings, sequence, urgent)
-          except RuntimeError:
-            self._pending.discard(key)
-            self._capacity[channel].release()
-            state = "failed"
-          else:
-            state = "queued"
-            def completed(_future):
-              with self._lock:
-                if key is not None:
-                  self._pending.discard(key)
-                  # Accepted network sends may have reached the recipient even
-                  # on a transport failure; only rejected admission is retried.
-                  self._seen[key] = time.monotonic()
-                  while len(self._seen) > 1536:
-                    self._seen.pop(next(iter(self._seen)))
-                self._capacity[channel].release()
-            future.add_done_callback(completed)
-      result = {"status": state, "sent_at": None}
-      if state == "queue_full" and self._status.get(channel, {}).get("status") != "queue_full":
-        self.log(f"{channel} 通知队列已满，本次未入队，可在容量恢复后重试。")
-      self._status[channel] = result
-      return result, future
+          sent_at = time.time()
+          ok = getattr(self, f"_send_{channel}")(title, message, settings, urgent)
+          status = "unknown" if ok is None else "success" if ok else "failed"
+    except Exception as exc:
+      if sent_at is not None:
+        status = "unknown"
+      elif isinstance(exc, PermissionError):
+        status = "denied"
+      self.log(f"{channel} 通知未确认送达，请检查授权、渠道配置与网络。")
+    finally:
+      settings.clear()
+      _authorized.reset(token)
+    with self._lock:
+      if not authorized():
+        return cancelled
+      result = {"status": status, "sent_at": sent_at}
+      if self._status_sequence[channel] == sequence:
+        self._status[channel] = result
+      return result
+
+  def _submit(self, channel, title, message, event_type, event_key, urgent):
+    # Called under one lock across the fan-out, so all jobs belong to one configuration.
+    state = self._channel_state(channel, event_type)
+    key = (channel, event_type, hashlib.sha256(event_key.encode()).digest())
+    if self._pauses or self._closed:
+      return {"status": "cancelled", "sent_at": None}, None
+    if state == "ready" and (key in self._seen or key in self._pending):
+      return {"status": "duplicate", "sent_at": None}, None
+    sequence = self._status_sequence[channel] + 1
+    self._status_sequence[channel] = sequence
+    future = None
+    if state == "ready":
+      if not self._capacity[channel].acquire(blocking=False):
+        state = "queue_full"
+      else:
+        try:
+          future = self._executors[channel].submit(self._deliver, channel, title, message, event_type,
+                                                   event_key, self._generation, sequence, urgent)
+        except RuntimeError:
+          self._capacity[channel].release()
+          state = "failed"
+        else:
+          state = "queued"
+          self._pending[key] = future
+          # A rejected admission is retryable. An accepted send may have reached the recipient.
+          if event_type is not None or event_key:
+            self._seen[key] = None
+            # Order transitions also have durable claims. Bound the in-process cache
+            # of hashed event IDs and test request IDs for long monitoring sessions.
+            if len(self._seen) > 4096:
+              self._seen.pop(next(iter(self._seen)))
+
+          def completed(_future):
+            with self._lock:
+              self._pending.pop(key, None)
+              self._capacity[channel].release()
+          future.add_done_callback(completed)
+    result = {"status": state, "sent_at": None}
+    if state == "queue_full" and self._status.get(channel, {}).get("status") != "queue_full":
+      self.log(f"{channel} 通知队列已满，本次未入队，可在容量恢复后重试。")
+    self._status[channel] = result
+    return result, future
 
   def enqueue(self, title: str, message: str, *, event_type: str, event_key: str) -> Dict[str, dict]:
     with self._lock:
-      settings = dict(self.settings)
-    results = {}
-    selected = settings.get("event_channels", {}).get(event_type, [])
-    urgent = event_type in URGENT_EVENTS
-    for channel in CHANNELS:
-      state = "disabled" if channel not in selected else self._channel_state(channel, settings)
-      results[channel], _ = self._submit(channel, title, message, settings, state, event_key, urgent)
-    return results
+      return {channel: self._submit(channel, title, message, event_type, event_key, event_type in URGENT_EVENTS)[0]
+              for channel in CHANNELS}
 
-  def test_notification(self) -> Dict[str, dict]:
-    """Send fixed content on configured channels, independent of event filters.
-
-    Sent as urgent, so a phone channel demonstrates the alert level a hit would use.
-    """
+  def test_notification(self, request_id="", *, generation=None) -> Dict[str, dict]:
+    """Explicit tests use fixed content and their own IDs, independent of event filters."""
     with self._lock:
-      settings = dict(self.settings)
-    futures = {}
-    results = {}
-    for channel in CHANNELS:
-      state = self._channel_state(channel, settings)
-      results[channel], future = self._submit(channel, "RailWatch 测试通知", "这是一条不包含行程或乘客信息的测试通知。", settings, state,
-                                              urgent=True)
-      if future is not None:
-        futures[channel] = future
-    # One shared waiting deadline; a slow channel does not add twelve seconds
-    # for each later channel. Unfinished sends stay queued in the public state.
-    wait(list(futures.values()), timeout=12)
-    for channel, future in futures.items():
-      if future.done():
-        results[channel] = future.result()
-    return results
+      if generation is not None and generation != self._generation:
+        return {channel: {"status": "cancelled", "sent_at": None} for channel in CHANNELS}
+      generation = self._generation
+      jobs = {channel: self._submit(channel, "RailWatch 测试通知", "这是一条不包含行程或乘客信息的测试通知。",
+                                    None, request_id, True) for channel in CHANNELS}
+    wait([future for _, future in jobs.values() if future], timeout=12)
+    with self._lock:
+      if generation != self._generation:
+        return {channel: {"status": "cancelled", "sent_at": None} for channel in CHANNELS}
+      return {channel: future.result() if future and future.done() else result
+              for channel, (result, future) in jobs.items()}
 
-  def notify(self, title: str, message: str, urgent: bool = False) -> Dict[str, bool]:
-    results = {
-      "desktop_urgent": bool(self.settings.get("desktop_urgent")),
-      "sound_loop": bool(self.settings.get("sound_loop")) and urgent,
-      **{channel: False for channel in CHANNELS},
-    }
-    settings = dict(self.settings)
-    for channel in CHANNELS:
-      if self._channel_state(channel, settings) == "ready":
-        results[channel] = self._deliver(channel, title, message, settings, urgent=urgent)["status"] == "success"
-    return results
-
-  def _send_server_chan(self, title: str, message: str, settings: dict, urgent: bool = False) -> bool:
+  def _send_server_chan(self, title: str, message: str, settings: dict, urgent: bool = False) -> Optional[bool]:
     key = str(settings.get("server_chan_key") or "").strip()
     if not key:
       return False
@@ -216,9 +279,9 @@ class NotificationService:
       return bool(ok)
     except (OSError, ValueError):
       self.log("Server酱通知异常，请检查网络或渠道配置。")
-      return False
+      return None
 
-  def _send_wecom_webhook(self, title: str, message: str, settings: dict, urgent: bool = False) -> bool:
+  def _send_wecom_webhook(self, title: str, message: str, settings: dict, urgent: bool = False) -> Optional[bool]:
     url = https_url(settings.get("wecom_webhook_url"))
     if not url:
       return False
@@ -236,9 +299,9 @@ class NotificationService:
       return bool(ok)
     except (OSError, ValueError):
       self.log("企业微信 webhook 通知异常，请检查网络或渠道配置。")
-      return False
+      return None
 
-  def _send_email(self, title: str, message: str, settings: dict, urgent: bool = False) -> bool:
+  def _send_email(self, title: str, message: str, settings: dict, urgent: bool = False) -> Optional[bool]:
     host = str(settings.get("email_smtp_host", "")).strip()
     user = str(settings.get("email_user", "")).strip()
     password = str(settings.get("email_password", "")).strip()
@@ -253,23 +316,27 @@ class NotificationService:
     try:
       context = ssl.create_default_context()
       if port == 587:
+        _check_authorization()
         connection = smtplib.SMTP(host, port, timeout=10)
       else:
+        _check_authorization()
         connection = smtplib.SMTP_SSL(host, port, context=context, timeout=10)
       with connection as smtp:
         if port == 587:
           smtp.ehlo()
           smtp.starttls(context=context)
           smtp.ehlo()
+        _check_authorization()
         smtp.login(user, password)
+        _check_authorization()
         smtp.sendmail(user, [recipient], mime.as_string())
-      self.log(f"邮件通知已发送至 {redact_sensitive_text(recipient)}。")
+      self.log("邮件通知已发送。")
       return True
     except (smtplib.SMTPException, OSError):
       self.log("邮件通知异常，请检查 SMTP 配置与网络。")
-      return False
+      return None
 
-  def _send_bark(self, title: str, message: str, settings: dict, urgent: bool = False) -> bool:
+  def _send_bark(self, title: str, message: str, settings: dict, urgent: bool = False) -> Optional[bool]:
     key = str(settings.get("bark_key", "")).strip()
     server = https_url(settings.get("bark_server") or NOTIFICATION_FIELDS["bark_server"]["default"])
     if not key or not server:
@@ -286,9 +353,9 @@ class NotificationService:
       return ok
     except (urllib.error.URLError, OSError, ValueError):
       self.log("Bark 通知异常，请检查网络或渠道配置。")
-      return False
+      return None
 
-  def _send_ntfy(self, title: str, message: str, settings: dict, urgent: bool = False) -> bool:
+  def _send_ntfy(self, title: str, message: str, settings: dict, urgent: bool = False) -> Optional[bool]:
     endpoint = ntfy_endpoint(settings.get("ntfy_topic_url"))
     token = str(settings.get("ntfy_token", "")).strip()
     if endpoint is None:
@@ -304,9 +371,9 @@ class NotificationService:
       return ok
     except (urllib.error.URLError, OSError, ValueError):
       self.log("ntfy 通知异常，请检查网络或渠道配置。")
-      return False
+      return None
 
-  def _send_dingtalk(self, title: str, message: str, settings: dict, urgent: bool = False) -> bool:
+  def _send_dingtalk(self, title: str, message: str, settings: dict, urgent: bool = False) -> Optional[bool]:
     url = https_url(settings.get("dingtalk_webhook_url"))
     if not url:
       return False
@@ -326,9 +393,9 @@ class NotificationService:
       return ok
     except (OSError, ValueError):
       self.log("钉钉通知异常，请检查网络或渠道配置。")
-      return False
+      return None
 
-  def _send_feishu(self, title: str, message: str, settings: dict, urgent: bool = False) -> bool:
+  def _send_feishu(self, title: str, message: str, settings: dict, urgent: bool = False) -> Optional[bool]:
     url = https_url(settings.get("feishu_webhook_url"))
     if not url:
       return False
@@ -346,9 +413,9 @@ class NotificationService:
       return ok
     except (OSError, ValueError):
       self.log("飞书通知异常，请检查网络或渠道配置。")
-      return False
+      return None
 
-  def _send_pushplus(self, title: str, message: str, settings: dict, urgent: bool = False) -> bool:
+  def _send_pushplus(self, title: str, message: str, settings: dict, urgent: bool = False) -> Optional[bool]:
     token = str(settings.get("pushplus_token") or "").strip()
     if not token:
       return False
@@ -360,9 +427,9 @@ class NotificationService:
       return ok
     except (OSError, ValueError):
       self.log("PushPlus 通知异常，请检查网络或渠道配置。")
-      return False
+      return None
 
-  def _send_custom_webhook(self, title: str, message: str, settings: dict, urgent: bool = False) -> bool:
+  def _send_custom_webhook(self, title: str, message: str, settings: dict, urgent: bool = False) -> Optional[bool]:
     url = https_url(settings.get("custom_webhook_url"))
     if not url:
       return False
@@ -375,7 +442,7 @@ class NotificationService:
       return ok
     except (OSError, ValueError):
       self.log("自定义 Webhook 通知异常，请检查网络或渠道配置。")
-      return False
+      return None
 
 
 # Every channel in the shared table needs exactly one ``_send_<channel>`` sender.

@@ -1055,6 +1055,22 @@ class OrderJournal:
                              "ORDER BY sequence LIMIT 1", (intent_id,)).fetchone()
             return row[0] if row else None
 
+    def claim_notification(self, intent_id, stage, event_type, channel):
+        """Claim before transport. A run-level marker must not change the order revision."""
+        expected = PAYMENT if stage in ("payment_urgent", "alternate_pending_payment") else stage
+        # No endpoint, body, credential or passenger data is needed for recovery.
+        key = hashlib.sha256(json.dumps([intent_id, stage, event_type, channel]).encode()).hexdigest()
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            facts = self._facts(db, intent_id)
+            if facts.issues or facts.official != expected or expected not in (PAYMENT, "active", "fulfilled"):
+                return False
+            if db.execute("SELECT 1 FROM order_events WHERE run_id=? AND stage='notification_claim' "
+                          "AND json_extract(detail,'$.key')=?", (facts.run, key)).fetchone():
+                return False
+            self._insert_event(db, facts.run, None, "notification_claim", {"key": key})
+            return True
+
     def claim_payment_urgent(self, intent_id, order_id):
         """Claim a reminder once while the bound order is still pending payment."""
         with self.connection() as db:
