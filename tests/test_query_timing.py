@@ -20,6 +20,7 @@ class QueryTimingTests(unittest.TestCase):
         self.monitor = TicketMonitor(Mock(), {"date": "2026-10-10", "date_range": "单日",
             "from_station_cn": "北京", "to_station_cn": "上海"}, log_callback=lambda _: None,
             order_journal=self.journal, run_id="timing", wait_callback=self.advance)
+        self.monitor.execution_allowed = lambda kind: True
         self.monitor._fill_query_params = lambda **kwargs: self.delay(.1, True)
         self.monitor.query_executor = Mock()
         self.monitor.query_executor.current.return_value = True

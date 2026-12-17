@@ -351,6 +351,7 @@ class OvernightWorkerTests(unittest.TestCase):
             monitor._apply_loop_date(1)
             monitor.row_parser.selected_route = Mock(return_value=None)
             monitor.alternate_flow.try_alternate_order = Mock(return_value=OrderResult("unknown"))
+            monitor.execution_allowed = lambda kind: True
             monitor._execute_order(("G101", "二等座", "候补", Mock(), Mock(), "alternate"))
             self.assertEqual(bridge.order_journal.pending()["config"]["_alternate_dates"], dates)
             with self.assertRaises(ValueError):

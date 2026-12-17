@@ -20,6 +20,15 @@ describe("bounded logs and task ownership", () => {
     expect(store.getState().droppedLogs).toBe(0);
   }, 15_000); // Capacity/retention regression, not a five-second performance budget.
 
+  test("order revisions are compared without rounding adjacent SQLite event IDs", () => {
+    const store = createRailWatchStore();
+    const intent = { intent_id:"a", kind:"alternate", train_code:"D1", date:"2026-09-24", seat:"二等座" };
+    store.getState().applyState({ ...defaultStatus, order: { intent, status:"active", order_revision:"9007199254740993-new" } });
+    store.getState().applyState({ ...defaultStatus, order: { intent, status:"unknown", order_revision:"9007199254740992-old", can_dismiss:true } });
+    expect(store.getState().status.order?.status).toBe("active");
+    expect(store.getState().status.order?.can_dismiss).toBeFalsy();
+  });
+
   test("old ticks, notifications, and final states cannot replace a new task", () => {
     const store = createRailWatchStore();
     store.getState().applyState({ ...defaultStatus, task:{run_id:"old", status:"querying"} });

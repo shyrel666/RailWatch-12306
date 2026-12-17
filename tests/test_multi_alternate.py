@@ -51,6 +51,7 @@ class MultiAlternateTests(unittest.TestCase):
                     monitor._mark("alternate_submit")
                     return OrderResult("pending_payment", order_id="E1", evidence={"matched": True})
                 monitor.alternate_flow.try_alternate_order = submit
+                monitor.execution_allowed = lambda kind: True
                 self.assertTrue(monitor._execute_order(("G101", "二等座", "候补", Mock(), Mock(), "alternate")))
                 stored = OrderIntent.from_dict(journal.pending()["intent"])
                 self.assertEqual(len(stored.choices), 2)

@@ -62,16 +62,16 @@ class ReviewRegressionTests(unittest.TestCase):
                 page = Mock()
                 page.result.return_value = OrderResult("unknown")
                 page.snapshot.return_value = {"formReady":True}
-                def cancelled(*args, **kwargs):
-                    if submitted:
-                        bridge.order_journal.mark(task.run_id, "regular_submit", intent.intent_id)
-                    raise TaskCancelled()
-                page.regular.side_effect = cancelled
+                bridge.driver = Mock()
+                if submitted:
+                    bridge.order_journal.mark("original", "regular_submit", intent.intent_id)
+                page.result.side_effect = TaskCancelled()
                 with patch.object(bridge, "_ensure_driver", return_value=Mock()), \
                      patch.object(bridge, "_start_monitor_heartbeat"), \
                      patch("railwatch_bridge.guard_browser", return_value=nullcontext()), \
                      patch("railwatch_bridge.OrderPage", return_value=page):
                     bridge._resume_order_worker(task, bridge.order_journal.pending())
+                page.regular.assert_not_called()
                 self.assertIsNotNone(bridge.order_journal.pending())
                 self.assertEqual(bridge.order_journal.submission_started(intent.intent_id), submitted)
                 try:
@@ -102,8 +102,9 @@ class ReviewRegressionTests(unittest.TestCase):
                     "import os, sys",
                     "from railwatch_orders import OrderJournal",
                     "journal = OrderJournal(sys.argv[1])",
-                    "assert journal.claim_resume('crash', sys.argv[2])",
-                    "if sys.argv[3] == '1': journal.mark('crash', 'regular_submit', sys.argv[2])",
+                    "if sys.argv[3] == '1': journal.mark('original', 'regular_submit', sys.argv[2])",
+                    "lease = journal._try_resume_lease()",
+                    "assert lease",
                     "os._exit(0)",
                 ])
                 completed = subprocess.run([sys.executable, "-c", code, journal.filename, intent.intent_id, str(int(submitted))],

@@ -197,6 +197,7 @@ export function UpdatePanel({
 
       <div className="rw-update-stub">
         <div className="rw-update-body">
+          {downloaded || manual ? <p className="rw-update-detail">旧版安装器或卸载器可能独立删除本地订单数据。升级前请先核对并保全数据，勿选择删除用户数据。</p> : null}
           {detail ? <p className="rw-update-detail">{detail}</p> : null}
           {error ? (
             <p className={`rw-update-note ${downloaded ? "warning" : "error"}`} role="alert">

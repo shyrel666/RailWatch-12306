@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from gui_12306_0 import TicketMonitor
-from railwatch_orders import OrderJournal, OrderResult
+from railwatch_orders import OrderJournal, OrderResult, precheck_failure
 
 
 CONFIG = {"date": "2026-10-10", "date_range": "±1天", "from_station_cn": "北京",
@@ -34,10 +34,17 @@ class CandidateRecoveryTests(unittest.TestCase):
         self.rows = [{"train": train, "element": Mock(), "seats": {"二等座": "有", "一等座": "无"}}
                      for train in ("G101", "G102")]
         self.monitor._row_snapshot = self.rows
+        self.monitor.execution_allowed = lambda kind: True
         self.hit = ("G101", "二等座", "有", self.rows[0]["element"], Mock(), "book")
 
+    def test_regular_order_binds_only_selected_query_times(self):
+        self.rows[0].update(departure_time="08:00", arrival_time="12:50")
+        self.rows[1].update(departure_time="09:30", arrival_time="11:50")
+        self.sold_out()
+        self.assertEqual(self.monitor.order_page.trip_times, ("08:00", "12:50"))
+
     def sold_out(self):
-        self.monitor.submit_flow.try_auto_submit = Mock(return_value=OrderResult("sold_out", no_order=True))
+        self.monitor.submit_flow.try_auto_submit = Mock(return_value=precheck_failure("余票不足", sold_out=True))
         self.assertFalse(self.monitor._execute_order(self.hit))
         self.assertIsNone(self.journal.pending())
 
@@ -114,7 +121,7 @@ class CandidateRecoveryTests(unittest.TestCase):
     def test_stop_after_failure_never_schedules_retry(self):
         def submit(*args, **kwargs):
             self.monitor.should_stop = lambda: True
-            return OrderResult("sold_out", no_order=True)
+            return precheck_failure("余票不足", sold_out=True)
         self.monitor.submit_flow.try_auto_submit = submit
         self.assertTrue(self.monitor._execute_order(self.hit))
         self.assertEqual(self.monitor._candidate_cooldowns, {})

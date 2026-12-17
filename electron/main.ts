@@ -465,7 +465,10 @@ async function prepareAndExit(purpose: "install" | "quit", deadline: number) {
     check(draft);
     const timeoutMs = remaining(deadline);
     const result = await pythonRuntime.request<{ ready: boolean; reason?: string; prepareRequestId?: string }>(
-      "prepareShutdown", { purpose, timeoutMs }, {
+      "prepareShutdown", { purpose, timeoutMs,
+        ...(installing && process.platform === "win32" ? { updateMode: "nsis-updated" } : {}),
+        ...(installing && process.platform === "darwin" ? { updateMode: "squirrel-mac" } : {}),
+      }, {
         timeoutMs, onRequest: (id, current) => { preparation = { id, current }; },
       });
     check(draft);
@@ -913,6 +916,18 @@ ipcMain.handle("railwatch:command", async (event, command: string, payload: Reco
   if (command === "startMonitor" && !runtimePreferencesLoaded) {
     await loadInitialRuntimePreferences();
     if (!valid()) return { cancelled: true };
+  }
+  if (command === "continueOrder" || command === "dismissOrder") {
+    const { intent_id, order_revision } = normalizedPayload;
+    const stale = "订单仍受保护或已变化，请刷新后继续核对。";
+    if (typeof intent_id !== "string" || !intent_id.trim() || typeof order_revision !== "string" || !order_revision.trim()
+        || Object.keys(payload).some(key => key !== "intent_id" && key !== "order_revision")) throw new Error(stale);
+    const detail = await pythonRuntime.request<{ summary?: Record<string, unknown> }>("orderDetail", { intent_id });
+    if (!valid()) return { cancelled: true };
+    const saved = detail?.summary;
+    if (saved?.intent_id !== intent_id || saved.order_revision !== order_revision ||
+        (command === "dismissOrder" ? saved.can_dismiss !== true :
+          !saved.recovery_required && !(Array.isArray(saved.history_risks) && saved.history_risks.length))) throw new Error(stale);
   }
   const confirmation = getCommandConfirmation(command, normalizedPayload, { maintenanceSleep });
   const requestPayload = { ...normalizedPayload };

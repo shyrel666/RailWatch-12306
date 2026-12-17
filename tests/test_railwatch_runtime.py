@@ -34,6 +34,19 @@ def dispatched_commands():
 
 
 class RailWatchRuntimeTests(unittest.TestCase):
+    def test_recovery_and_dismissal_reject_missing_identity_revision_and_trade_parameters(self):
+        bridge = Mock()
+        runtime = RailWatchRuntime(bridge=bridge, writer=Mock())
+        self.addCleanup(runtime.shutdown)
+        target = {"intent_id": "a", "order_revision": "9007199254740993-hash"}
+        for command in ("continueOrder", "dismissOrder"):
+            for payload in ({}, {"intent_id": "a"}, {**target, "intent_id": "  "},
+                            {**target, "order_revision": 45}, {**target, "alternate_deadline": "18:00"}):
+                with self.subTest(command=command, payload=payload), self.assertRaises(ValueError):
+                    runtime._dispatch(command, payload)
+        bridge.continue_order.assert_not_called()
+        bridge.dismiss_order.assert_not_called()
+
     def test_handle_line_emits_runtime_error_for_invalid_json(self):
         events = []
         runtime = RailWatchRuntime(bridge=Mock(), writer=lambda payload: events.append(payload))
@@ -96,6 +109,29 @@ class RailWatchRuntimeTests(unittest.TestCase):
         item, = bridge.load_trip_presets()["items"]
         self.assertEqual((item["id"], item["config"]["train_code"]), (preset_id, "G3"))
 
+    def test_only_matching_main_preserving_update_gets_the_narrow_exit_exception(self):
+        self.assertNotIn("prepareShutdown", renderer_commands())
+        for platform, mode, allowed in (("win32", "nsis-updated", True), ("win32", None, False),
+                                        ("win32", "uninstall", False), ("darwin", "nsis-updated", False),
+                                        ("darwin", "squirrel-mac", True), ("darwin", None, False),
+                                        ("win32", "squirrel-mac", False), ("linux", "squirrel-mac", False)):
+            bridge = Mock()
+            bridge.task_activity.return_value = {"state": "idle", "unresolved_order": False}
+            bridge.prepare_shutdown.return_value = {"ready": True}
+            runtime = RailWatchRuntime(bridge=bridge, writer=Mock())
+            self.addCleanup(runtime.shutdown)
+            payload = {"purpose": "install", "updateMode": mode}
+            with runtime._guard:
+                runtime._accept("req", "prepareShutdown", payload)
+            with patch("railwatch_runtime.sys.platform", platform):
+                self.assertTrue(runtime._dispatch("prepareShutdown", payload)["ready"])
+            self.assertIs(bridge.prepare_shutdown.call_args.kwargs.get("preserve_data", False), allowed)
+        installer = (ROOT / "build/installer.nsh").read_text(encoding="utf8")
+        uninstall = installer.split("!macro customUnInstall", 1)[1].split("!macroend", 1)[0].strip()
+        self.assertTrue(uninstall.startswith("${ifNot} ${isUpdated}"))
+        self.assertTrue(uninstall.endswith("${endif}"))
+        self.assertEqual(uninstall.count("RMDir /r"), installer.count("RMDir /r"))
+
     def test_renderer_whitelist_matches_runtime_dispatch(self):
         """A whitelisted command the runtime cannot handle fails only when used; one missing from the whitelist cannot be sent."""
         renderer, dispatched = renderer_commands(), dispatched_commands()
@@ -114,7 +150,8 @@ class RailWatchRuntimeTests(unittest.TestCase):
         runtime = RailWatchRuntime(bridge=Mock(), writer=lambda _payload: None)
         try:
             for command in dispatched:
-                runtime._dispatch(command, {})
+                runtime._dispatch(command, {"intent_id": "id", "order_revision": "rev"}
+                                  if command in ("continueOrder", "dismissOrder") else {})
             with self.assertRaisesRegex(ValueError, "未知命令"):
                 runtime._dispatch("retryRuntime", {})
         finally:

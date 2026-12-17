@@ -5,7 +5,7 @@ App or on the website is invisible to it, and outside the Spring Festival period
 the official waitlist still fulfils a ticket that conflicts with one already held.
 
 Read-only: official orders are read in a temporary tab and nothing on them is
-clicked. A missed conflict is acceptable, a wrong stop is not. Only an
+clicked. Incomplete reads block automation at the caller. Only an
 identified, active order of a configured passenger on a task date counts, and
 only for a target train or one of the task's exact station pairs.
 """
@@ -27,9 +27,102 @@ ACTIVE_STATE = re.compile("已支付|待支付|等待支付")
 TAB_STATE_JS = r"""
 const visible = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility === 'visible');
 const text = e => (e?.innerText || '').replace(/\s+/g, ' ').trim();
-return {active: [...document.querySelectorAll('.panel-tab .tab-hd-list li.active')].map(text),
+return {empty: [...document.querySelectorAll('.no-data,.no-result,.order-empty,.tips-txt')]
+          .some(e => visible(e) && /^(您没有未出行订单|暂无未出行订单|没有未出行订单)[。！]?$/.test(text(e))),
+        active: [...document.querySelectorAll('.panel-tab .tab-hd-list li.active')].map(text),
         loading: [...document.querySelectorAll('.loading,.loading-box,#J-loading')].filter(visible).length};
 """
+
+
+# login/conf is the same read used by the official header. Return only a
+# digest to WebDriver. No name, username, cookie or response is persisted.
+ACCOUNT_CONF_JS = r"""
+const [pageCheck, allowFixture] = arguments;
+const done = arguments[arguments.length - 1];
+const prior = arguments.length === 4 ? arguments[2] : null;
+const abort = new AbortController();
+let finished = false;
+const finish = value => {
+  if (!finished) { finished = true; clearTimeout(timer); done(value); }
+};
+const timer = setTimeout(() => { abort.abort(); finish(null); }, 2800);
+const identity = async raw => {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const bytes = new TextEncoder().encode(raw.trim());
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+};
+(async () => {
+  if (allowFixture && location.protocol === 'file:') {
+    const tags = document.querySelectorAll('[data-railwatch-fixture-user]');
+    return tags.length === 1 ? identity(tags[0].dataset.railwatchFixtureUser) : null;
+  }
+  if (location.origin !== 'https://kyfw.12306.cn') return null;
+  const current = window.getUserName;
+  const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+  const headers = [...document.querySelectorAll('#J-header-logout a.txt-primary,#login_user')].filter(visible);
+  if (headers.length > 1 || window.isLogin === 'N' || window.ajaxLogin_flag === false) return null;
+  const header = headers[0];
+  const readLabel = () => {
+    const text = header?.innerText.trim();
+    return header?.id === 'login_user' ? text.replace(/^您好[，,\s]*/, '').trim() : text;
+  };
+  const label = readLabel();
+  if (headers.length && (!label || /^(?:请)?登录$/.test(label) ||
+        (window.nameShow && window.nameShow !== label))) return null;
+  // The modern header publishes both fields from the same successful conf
+  // response. A display name alone (including the old header) is never an ID.
+  if (pageCheck && headers.length === 1 && window.isLogin === 'Y' &&
+      typeof current === 'string' && current.trim()) return identity(current);
+  // Classic pages have no stable ID in the header. A recent verified
+  // response may be reused only for this document, URL and visible header.
+  const href = location.href;
+  const stamp = pageCheck && prior !== null && label && !current
+    ? await identity(JSON.stringify([performance.timeOrigin, href, header.id, label])) : null;
+  const unchanged = () => href === location.href && (!header || (visible(header) && readLabel() === label)) &&
+    window.getUserName === current && window.isLogin !== 'N' && window.ajaxLogin_flag !== false;
+  if (stamp && stamp === prior && unchanged()) return {reuse:true};
+  const response = await fetch('/otn/login/conf', {
+    method:'POST', mode:'same-origin', credentials:'same-origin', redirect:'error',
+    cache:'no-store', signal:abort.signal
+  });
+  if (!response.ok) return null;
+  const {data} = await response.json();
+  if (data?.is_login !== 'Y' || typeof data.user_name !== 'string') return null;
+  if ((current && current !== data.user_name) || (label && label !== data.name)) return null;
+  const digest = await identity(data.user_name);
+  if (!unchanged()) return null;
+  return stamp ? {digest, stamp} : digest;
+})().then(finish, () => finish(null));
+"""
+
+
+def account_identity(driver, *, page_check=False, allow_fixture=False, cache=None):
+    """Only dispatch checks can reuse a short-lived, task-local document proof."""
+    try:
+        args = [page_check, allow_fixture]
+        if page_check and cache is not None:
+            previous = cache.copy()
+            cache.clear()
+            if time.monotonic() >= previous.get("expires", 0):
+                previous.clear()
+            args.append(previous.get("stamp", ""))
+        value = driver.execute_async_script(ACCOUNT_CONF_JS, *args)
+        if page_check and cache is not None and isinstance(value, dict):
+            if value.get("reuse") is True:
+                if not previous:
+                    return None
+                cache.update(previous)  # Never slide the expiry on a cache hit.
+                return previous["digest"]
+            stamp, value = value.get("stamp"), value.get("digest")
+            if not all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item) for item in (stamp, value)):
+                return None
+            cache.update(stamp=stamp, digest=value, expires=time.monotonic() + 2.0)
+        return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else None
+    except Exception as exc:
+        if is_session_lost(exc):
+            raise
+        return None
 
 
 def trip_conflicts(orders, config, dates, known_routes=()):
@@ -101,7 +194,17 @@ def read_existing_orders(page, *, url=ORDER_URL, budget=10.0, settle=3.0, timing
         return None
 
     def identified(snap):
-        return [record for record in snap.get("orders", []) if record.get("order_id")]
+        records = snap.get("orders", [])
+        if (any(not item.get("order_id") or item.get("state_conflict") or not item.get("passengers")
+                or not item.get("text") or not item.get("state")
+                or item.get("kind") != "regular"
+                or not (item.get("payment") or ACTIVE_STATE.search(item["state"])
+                        or re.search("已取消|已退票|已过期|支付超时", item["state"]))
+                or len(set(re.findall(r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}", item["text"]))) != 1
+                for item in records)
+                or snap.get("verification") or snap.get("dialogs") or snap.get("processing")):
+            timing["reason"] = "partial"
+        return [record for record in records if record.get("order_id")]
 
     unfinished = {}
 
@@ -141,18 +244,23 @@ def read_existing_orders(page, *, url=ORDER_URL, budget=10.0, settle=3.0, timing
             active = isinstance(state, dict) and state.get("active") == [UNTRAVELED_TAB]
             records = identified(snap) if active else []
             # Cards may be added one after another: accept a list once two reads agree.
-            if records and seen is not None and len(records) == seen:
+            if records and seen == records and not state.get("loading"):
                 return records
-            seen = len(records) if records else None
+            seen = records or None
             left = until - time.monotonic()
             if left <= 0:
                 if records:
+                    timing["reason"] = "partial"
                     return records
                 if not active:
                     return unreadable("tab_not_active")
                 if state.get("loading"):
                     return unreadable("loading")
-                return [] if full else unreadable("budget")
+                if not full:
+                    return unreadable("budget")
+                if hasattr(page, "expected_account") and state.get("empty") is not True:
+                    return unreadable("untraveled_unreadable")
+                return []
             page.wait(min(page.poll_interval, left))
         raise TaskCancelled()
 
@@ -184,6 +292,8 @@ def read_existing_orders(page, *, url=ORDER_URL, budget=10.0, settle=3.0, timing
                 timing["tabs_ms"] = spent(opened)
                 if tab is None:
                     return list(unfinished.values()) or None
+                if hasattr(page, "expected_account") and account_identity(driver, page_check=True) != page.expected_account:
+                    return unreadable("account_changed")
                 tab.click()
                 clicked = time.monotonic()
                 untraveled = untraveled_records()
@@ -197,6 +307,11 @@ def read_existing_orders(page, *, url=ORDER_URL, budget=10.0, settle=3.0, timing
                 return list(unfinished.values())
             if untraveled is None:
                 return list(unfinished.values()) or None
+            if hasattr(page, "expected_account"):
+                if account_identity(driver, page_check=True) != page.expected_account:
+                    timing["reason"] = "account_changed"
+                if not timing.get("reason"):
+                    timing["complete"] = True
             return list(unfinished.values()) + untraveled
         except BaseException as exc:
             primary_error = exc

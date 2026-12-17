@@ -5,6 +5,9 @@ from dataclasses import asdict, dataclass, field, replace
 import base64
 import binascii
 import json
+import hashlib
+import re
+from datetime import date, datetime, timedelta, timezone
 import sqlite3
 import os
 import threading
@@ -29,25 +32,31 @@ TERMINAL = {"sold_out", "not_submitted", "fulfilled", "cancelled", "expired", "f
 QUERY_TELEMETRY_STAGES = frozenset({"query_click", "query_result", "query_timing"})
 BUFFERED_TELEMETRY_STAGES = QUERY_TELEMETRY_STAGES | {"scheduler_wake"}
 OFFICIAL_STATUSES = frozenset({"pending_payment", "active", "fulfilled", "cancelled", "expired", "failed"})
-EVENT_LABELS = {"submitting": "订单意图已在本地保存", "regular_submit": "已点击普通订单提交",
+ARCHIVE_REVIEW = "archive_manually_reviewed"
+EVENT_LABELS = {ARCHIVE_REVIEW: "已凭独立终态凭证完成人工复核，保留原官网记录",
+                "submitting": "订单意图已在本地保存", "regular_submit": "已记录普通单提交尝试",
                 "regular_auto_reconcile": "官网暂时异常，自动核对原订单",
                 "alternate_confirm_attempt": "已尝试确认原候补订单，后续仅核对结果",
-                "alternate_confirm_rejected": "浏览器未送达确认点击（按钮被遮挡或已刷新），可重新确认",
+                "alternate_confirm_rejected": "确认按钮被遮挡或已刷新，请人工核对",
                 "alternate_choices": "完整候补组合已在本地保存",
                 "alternate_options": "已读取官网候补截止选项", "alternate_form": "已核对候补条件和官网预估数据",
-                "alternate_quiet_confirm": "已自动确认官网静音车厢提示",
+                "alternate_quiet_confirm": "已记录静音车厢提示确认尝试",
                 "alternate_deadline_reselected": "已为尚未提交的原方案重选截止兑现时间",
-                "alternate_submit": "已点击候补订单提交", "resume_claimed": "开始恢复原订单",
+                "alternate_submit": "已记录候补单提交尝试", "resume_claimed": "开始恢复原订单",
                 "resume_released": "原订单恢复已结束", "dismissed": "用户结束本地核对；官方订单未取消",
                 "order_result": "订单页面核对结果", "pending_payment": "官方订单待支付",
                 "payment_urgent": "已触发待支付临期提醒",
                 "order_timing": "下单分步耗时",
+                "prefill_handoff": "预填信息需要人工核实",
+                "regular_confirm_attempt": "已记录普通单确认尝试",
+                "regular_confirm_dispatched": "已收到确认点击回执，仍需核对官网结果",
+                "dispatch_stopped": "已在派发前停止本次尝试",
                 "prefill_armed": "官方购票信息预填已就绪",
                 "prefill_fallback": "官方预填已回退常规查询",
                 "trip_check": "启动前已购行程检查",
                 "prefill_submit": "已尝试点击预填购票入口",
                 "prefill_click_rejected": "浏览器明确未送达预填购票点击",
-                "prefill_official_rejected": "官方明确拒绝预填购票且未生成订单",
+                "prefill_official_rejected": "官网已明确拒绝本次预填入口",
                 "prefill_form_opened": "预填已打开普通订单表单",
                 "active": "官方候补已生效", "fulfilled": "官方订单已完成"}
 
@@ -125,6 +134,228 @@ class OrderResult:
         return asdict(self)
 
 
+def precheck_failure(reason, *, sold_out=False, **evidence):
+    """Only callers still before a protected dispatch can issue this proof."""
+    return OrderResult("sold_out" if sold_out else "not_submitted", reason, no_order=True,
+                       evidence={**evidence, "precheck": "candidate_sold_out" if sold_out else "local"})
+
+
+PAYMENT = "pending_payment"
+PROTECTED = {PAYMENT, "active"}
+FORMAL = {"regular_submit", "alternate_submit", "regular_confirm_attempt", "alternate_confirm_attempt"}
+PREFILL_END = {"prefill_click_rejected", "prefill_form_opened", "prefill_official_rejected"}
+ATTEMPTS = FORMAL | {"prefill_submit", "alternate_quiet_confirm"}
+ORDER_CHANGED = "ORDER_INTENT_CHANGED：待核对订单已变化，请刷新后重试。"
+
+
+RECEIPTS = {**dict.fromkeys(PREFILL_END, "prefill_submit"),
+            "alternate_confirm_rejected": "alternate_confirm_attempt",
+            "alternate_quiet_accepted": "alternate_quiet_confirm", "dispatch_stopped": None}
+
+
+def _receipt_target(stage, detail):
+    if stage == "prefill_official_rejected" and detail.get("kind") not in ("sold_out", "not_on_sale"):
+        return None
+    if stage == "prefill_click_rejected" and detail.get("kind") not in (
+            "ElementClickInterceptedException", "StaleElementReferenceException", "ElementNotInteractableException"):
+        return None
+    return RECEIPTS[stage] or detail.get("stage")
+
+
+def _transition(kind, current, status):
+    if not current:
+        return status == PAYMENT
+    if status == current:
+        return True
+    if current == PAYMENT:
+        return status in {"fulfilled", "cancelled", "expired"} or kind == "alternate" and status == "active"
+    return current == "active" and status in {"fulfilled", "cancelled", "expired", "failed"}
+
+
+@dataclass
+class _Facts:
+    intent: OrderIntent
+    config: dict
+    result: OrderResult
+    unresolved: bool
+    run: str
+    updated: float
+    revision: str = ""
+    official: str = ""
+    verified_at: float | None = None
+    bound: str = ""
+    observation: str = ""
+    local_status: str = ""
+    verification: str = ""
+    pending: dict = field(default_factory=dict)
+    attempts: set = field(default_factory=set)
+    prefill_end: str = ""
+    rejection: str = ""
+    queued: bool = False
+    reserved: bool = False
+    legacy: bool = False
+    dismissed: bool = False
+    archive_reviewed: bool = False
+    no_order: bool = False
+    incomplete_history: bool = False
+    issues: set = field(default_factory=set)
+
+    @property
+    def unbound_choices(self):
+        return self.intent.kind == "alternate" and self.config.get("alternate_mode") == "multiple" and not self.intent.choices
+
+    def consume(self, seq, stage, at, detail, run):
+        if stage == "submitting":
+            self.legacy = "ledger_format" not in detail
+            if (run or not self.legacy) and run != self.run:
+                self.issues.add("预留任务不一致")
+            if self.reserved:
+                self.issues.add("重复预留")
+            self.reserved = True
+        elif stage in ATTEMPTS:
+            # 1.1.x retried clicks only after an explicit refusal. An outstanding
+            # attempt can never be overwritten by a later one to hide the gap.
+            duplicate = stage in self.attempts and not (
+                self.legacy and stage not in self.pending and (
+                    stage == "prefill_submit" and self.prefill_end == "prefill_click_rejected"
+                    or stage == "alternate_confirm_attempt"))
+            owner = self.run if self.legacy and not run else run
+            if duplicate or self.official or self.dismissed or owner != self.run:
+                self.issues.add("尝试冲突")
+            self.attempts.add(stage)
+            # 1.1.x recorded accepting the quiet-car notice, never a receipt.
+            # It preceded submission. Keep the attempt and its owner checks.
+            if not (self.legacy and self.intent.kind == "alternate" and stage == "alternate_quiet_confirm"):
+                self.pending[stage] = (str(seq), owner)
+            if stage == "prefill_submit":
+                self.prefill_end = self.rejection = ""
+        elif stage in RECEIPTS:
+            target = _receipt_target(stage, detail)
+            if (self.legacy and not self.unresolved and stage in PREFILL_END
+                    and "marker_sequence" not in detail and "kind" not in detail):
+                target = "prefill_submit"
+            pending = self.pending.get(target)
+            if (self.legacy and "marker_sequence" not in detail
+                    and stage in PREFILL_END | {"alternate_confirm_rejected"}):
+                # Read compatibility only. mark() always requires the exact
+                # sequence, even on an upgraded database.
+                paired = pending and int(pending[0]) < seq and (not run or run == pending[1])
+            else:
+                paired = pending == (detail.get("marker_sequence"), run)
+            if target not in ATTEMPTS or not paired:
+                self.issues.add("尝试回执无法匹配")
+                return
+            del self.pending[target]
+            if target == "prefill_submit":
+                self.prefill_end, self.rejection = stage, detail.get("kind", "")
+        elif stage in ("regular_confirm_dispatched", "regular_auto_reconcile"):
+            if "regular_confirm_attempt" not in self.attempts:
+                self.issues.add("确认回执缺少尝试标记")
+        elif stage in OFFICIAL_STATUSES and not self.official:
+            self.issues.add("官网状态缺少匹配证明")
+        elif stage == "dismissed":
+            self.dismissed = detail.get("user_confirmed") is True
+        elif stage == "order_result":
+            status = detail.get("status")
+            # Old order_result rows held just status and official. A partial
+            # modern event must not inherit the less expressive legacy rules.
+            legacy_result = self.legacy and set(detail) in ({"status", "official"}, {"status", "official", "order_id"})
+            if not legacy_result:
+                self.legacy = False
+            self.local_status = status
+            self.observation = detail.get("observation", status)
+            self.verification = detail.get("verification", "")
+            if detail.get("incomplete_history"):
+                self.incomplete_history = True
+            if detail.get("queue") or status in ("queuing", "queueFailed"):
+                self.queued = True
+            if detail.get("official") is True:
+                # Old events only have status + official. Never invent an ID.
+                oid = self.bound if legacy_result and "order_id" not in detail else detail.get("order_id")
+                if not oid or self.bound and self.bound != oid:
+                    self.issues.add("官网身份不完整或冲突")
+                    return
+                if (self.intent.kind == "alternate" and self.official == PAYMENT and status == "fulfilled"
+                        and not legacy_result and detail.get("fulfillment_verified") is not True):
+                    self.issues.add("缺少同单兑现证明")
+                    return
+                if not _transition(self.intent.kind, self.official, status):
+                    if self.official == "active" and status == PAYMENT:
+                        self.verification = "stale"
+                        return
+                    self.issues.add("官网状态冲突")
+                    return
+                self.official, self.bound, self.verified_at = status, oid, at
+                self.queued = False
+                self.pending.clear()
+            elif status in OFFICIAL_STATUSES and status != self.official:
+                self.issues.add("官网状态缺少匹配证明")
+            elif status in ("sold_out", "not_submitted"):
+                basis = detail.get("basis")
+                verified = (basis == "verifiedRejection" and self.prefill_end == "prefill_official_rejected"
+                            and (status, self.rejection) in (("sold_out", "sold_out"), ("not_submitted", "not_on_sale")))
+                local = (basis == "localPrecheck" and not self.attempts & FORMAL and
+                         (status, self.result.evidence.get("precheck")) in (
+                             ("not_submitted", "local"), ("sold_out", "candidate_sold_out")))
+                refused = status == "not_submitted" and (basis, self.prefill_end) in (
+                    ("refusedBeforeDispatch", "prefill_click_rejected"), ("stoppedBeforeDispatch", "dispatch_stopped"))
+                legacy_closed = (legacy_result and detail["official"] is False and not self.unresolved
+                                 and self.result.status == status and self.result.no_order is True
+                                 and not self.attempts & FORMAL and not self.official
+                                 and (self.prefill_end != "prefill_official_rejected" or not self.rejection
+                                      or (status, self.rejection) in (("sold_out", "sold_out"), ("not_submitted", "not_on_sale"))))
+                self.no_order = (legacy_closed or verified or local or refused) and not (self.pending or self.bound or self.queued)
+        elif stage in ("queuing", "queueFailed"):
+            self.queued = True
+
+    @property
+    def can_dismiss(self):
+        return (self.unresolved and self.result.status in ("unknown", "verification")
+                and not (self.bound or self.official or self.pending or self.queued or self.issues
+                         or not self.reserved or self.dismissed or self.unbound_choices))
+
+    def reviewable_archive(self, at):
+        # Expiry of the website search window alone is never evidence.
+        if (self.unresolved or self.archive_reviewed or not self.dismissed or not self.reserved
+                or not self.bound or self.bound != self.result.order_id or self.result.status != "dismissed"
+                or self.official not in PROTECTED or self.unbound_choices or self.pending or self.issues or self.queued
+                or self.intent.kind not in ("regular", "alternate")):
+            return False
+        dates = [date.fromisoformat(c.date) for c in self.intent.combinations]
+        dates.extend(date.fromisoformat(w.date) for w in self.intent.new_train_windows)
+        return max(dates) + timedelta(days=30) < datetime.fromtimestamp(at, timezone(timedelta(hours=8))).date()
+
+    def risks(self, *, selecting=False):
+        issues = self.issues.copy()
+        if not self.reserved or (self.unbound_choices and not selecting) or self.intent.kind not in ("alternate", "regular"):
+            issues.add("意图或组合不完整")
+        if not self.unresolved and not self.archive_reviewed:
+            if self.official in PROTECTED:
+                issues.add("待支付或生效后缺少可信终态")
+            if self.pending or self.queued:
+                issues.add("尝试或排队未结算")
+            if self.official in TERMINAL:
+                if self.result.status != self.official or self.result.order_id != self.bound or self.dismissed and self.local_status != self.official:
+                    issues.add("终态与记录冲突")
+            elif not self.official and not (
+                    self.result.status == "dismissed" and self.dismissed and not self.bound
+                    and self.local_status in ("unknown", "verification")
+                    or self.result.status in ("sold_out", "not_submitted") and self.no_order
+                    and not self.bound and self.result.no_order):
+                issues.add("缺少完整结算证据")
+        return sorted(issues)
+
+    def projection(self):
+        return {"order_revision": self.revision, "can_dismiss": self.can_dismiss,
+                "official_status": self.official or None, "verification": self.verification,
+                "last_observation": self.observation or None, "history_risks": self.risks()}
+
+    def effective(self):
+        if self.official:
+            return replace(self.result, status=self.official, order_id=self.bound, no_order=False)
+        return self.result
+
+
 class OrderJournal:
     """Commit intent before clicking. An unresolved intent blocks every new submission.
 
@@ -133,6 +364,9 @@ class OrderJournal:
     """
     def __init__(self, filename, *, telemetry_batch_size=64, telemetry_limit=20_000):
         self.filename = str(filename)
+        self._scan_state = "pending"
+        self._risks = {}
+        self._scan_guard = threading.Lock()
         self._resume_guard = threading.RLock()
         self._resume_owner = None
         self._telemetry_guard = threading.RLock()
@@ -156,6 +390,7 @@ class OrderJournal:
                 CREATE TABLE IF NOT EXISTS order_events (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, intent_id TEXT,
                     stage TEXT NOT NULL, at REAL NOT NULL, monotonic REAL NOT NULL, detail TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS order_events_intent_sequence ON order_events(intent_id,sequence);
                 CREATE INDEX IF NOT EXISTS order_events_intent_stage ON order_events(intent_id,stage);
                 CREATE INDEX IF NOT EXISTS order_events_stage_sequence ON order_events(stage,sequence DESC);
                 CREATE INDEX IF NOT EXISTS order_events_official_latest ON order_events(intent_id,sequence DESC)
@@ -181,6 +416,18 @@ class OrderJournal:
                     db.execute("UPDATE order_events SET stage='resume_released' WHERE stage='resume_claimed'")
             finally:
                 lease.close()
+
+        self.scan_history()
+
+    @contextmanager
+    def review_lease(self):
+        lease = self._try_resume_lease()
+        if lease is None:
+            raise RuntimeError("订单正在核对，请稍后再试。")
+        try:
+            yield
+        finally:
+            lease.close()
 
     def _try_resume_lease(self):
         path = self.filename + ".resume.lock"
@@ -356,17 +603,130 @@ class OrderJournal:
         finally:
             db.close()
 
+    @staticmethod
+    def _facts(db, intent_id):
+        row = db.execute("SELECT intent,config,result,unresolved,run_id,updated_at FROM orders WHERE intent_id=?",
+                         (intent_id,)).fetchone()
+        if not row:
+            raise ValueError(ORDER_CHANGED)
+        facts = _Facts(OrderIntent.from_dict(json.loads(row[0])), json.loads(row[1]),
+                       OrderResult(**json.loads(row[2])), bool(row[3]), row[4], row[5])
+        if (facts.intent.intent_id != intent_id or row[3] not in (0, 1)
+                or not all((facts.intent.train_code, facts.intent.seat, facts.intent.date, facts.intent.from_station,
+                            facts.intent.to_station, facts.intent.passengers, facts.run))):
+            facts.issues.add("意图身份异常")
+        if facts.result.evidence.get("matched") is True:
+            facts.bound = facts.result.order_id
+        elif facts.result.order_id or facts.result.status in OFFICIAL_STATUSES:
+            facts.issues.add("缺少官网匹配证据")
+        digest = hashlib.sha256(json.dumps(row).encode())
+        seq = 0
+        cursor = db.execute("SELECT sequence,stage,at,detail,run_id FROM order_events "
+                            "WHERE intent_id=? ORDER BY sequence", (intent_id,))
+        while batch := cursor.fetchmany(128):
+            for event in batch:
+                previous = seq
+                seq, stage, at, raw, run = event
+                detail = json.loads(raw)
+                if stage == ARCHIVE_REVIEW:
+                    terminal = detail.get("terminal")
+                    if (facts.reviewable_archive(at) and run == facts.run
+                            and detail.get("revision") == f"{previous}-{digest.hexdigest()}"
+                            and detail.get("confirmed") is True and detail.get("order_id") == facts.bound
+                            and re.fullmatch("[0-9a-f]{64}", detail.get("proof_sha256", ""))
+                            and terminal in TERMINAL and _transition(facts.intent.kind, facts.official, terminal)):
+                        facts.archive_reviewed = True
+                    else:
+                        facts.issues.add("人工复核凭证与原始记录不符")
+                elif facts.archive_reviewed:
+                    facts.issues.add("人工复核后记录发生变化")
+                    facts.archive_reviewed = False
+                digest.update(json.dumps(event).encode())
+                facts.consume(seq, stage, at, detail, run)
+        if facts.result.evidence.get("queue") in ("queuing", "queueFailed"):
+            facts.queued = True
+        if facts.unresolved and facts.result.status in ("unknown", "verification") and not facts.local_status:
+            facts.incomplete_history = True
+        if facts.incomplete_history:
+            facts.issues.add("原核对记录不完整")
+        if facts.bound and not facts.official:
+            facts.issues.add("缺少官网状态链")
+            if facts.result.status in OFFICIAL_STATUSES:
+                facts.official = facts.result.status
+        facts.revision = f"{seq}-{digest.hexdigest()}"
+        return facts
+
+    def _scan(self, db, *, selecting=None):
+        # A write gate repeats the complete snapshot check under BEGIN IMMEDIATE,
+        # including in-place changes below the high water.
+        risks = {}
+        cursor = db.execute("SELECT intent_id FROM orders ORDER BY intent_id")
+        while rows := cursor.fetchmany(64):
+            for (key,) in rows:
+                try:
+                    reasons = self._facts(db, key).risks(selecting=key == selecting)
+                    if reasons:
+                        risks[key] = reasons
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    risks[key] = ["原始订单记录不完整，请保全数据并人工核实"]
+        return risks
+
+    def scan_history(self):
+        if not self._scan_guard.acquire(blocking=False):
+            return {"state": "pending", "count": None}
+        self._scan_state = "pending"
+        try:
+            with self.connection() as db:
+                db.execute("BEGIN")
+                risks = self._scan(db)
+            self._risks = risks
+            self._scan_state = "blocked" if risks else "clear"
+        except Exception:
+            self._scan_state = "failed"
+        finally:
+            self._scan_guard.release()
+        return self.history_scan
+
+    @property
+    def history_scan(self):
+        state = self._scan_state
+        return {"state": state, "count": len(self._risks) if state in ("clear", "blocked") else None}
+
+    def _require_clear(self, db, *, selecting=None):
+        if self._scan_state == "clear" and self._scan_guard.acquire(blocking=False):
+            try:
+                if self._scan_state == "clear":
+                    # The quiet notice can precede the multi-choice editor.
+                    self._risks = self._scan(db, selecting=selecting)
+                    if not self._risks:
+                        return
+                    self._scan_state = "blocked"
+            except Exception:
+                self._scan_state = "failed"
+                raise
+            finally:
+                self._scan_guard.release()
+        raise RuntimeError("历史订单检查尚未通过，请在订单中心逐项核对并保全数据。")
+
+    def require_clear(self):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_clear(db)
+            if db.execute("SELECT 1 FROM orders WHERE unresolved=1").fetchone():
+                raise RuntimeError("存在待支付或待核对订单，请先继续核对。")
+
     def begin(self, run_id, intent, config, found=None):
         """Claim submission with one commit: telemetry, intent, submitting and the hit marker."""
         order_config = dict(config)
         order_config.pop("maintenance_sleep", None)
         with self._ordered_transaction() as db:
             if db.execute("SELECT 1 FROM orders WHERE unresolved=1").fetchone():
-                raise RuntimeError("存在未核对或待支付的订单，请先继续处理，禁止重复提交。")
+                raise RuntimeError("存在未核对或待支付的订单，请先继续核对，禁止重复提交。")
+            self._require_clear(db)
             db.execute("INSERT INTO orders VALUES(?,?,?,?,?,?,?)", (
                 intent.intent_id, run_id, json.dumps(asdict(intent), ensure_ascii=False),
                 json.dumps(order_config, ensure_ascii=False), json.dumps(OrderResult("submitting").payload()), 1, time.time()))
-            self._insert_event(db, run_id, intent.intent_id, "submitting")
+            self._insert_event(db, run_id, intent.intent_id, "submitting", {"ledger_format": 2})
             if found:
                 self._insert_event(db, run_id, intent.intent_id, found)
 
@@ -378,18 +738,16 @@ class OrderJournal:
             if not row:
                 raise RuntimeError("候补意图已失效")
             saved, config, result = OrderIntent.from_dict(json.loads(row[0])), json.loads(row[1]), json.loads(row[2])
-            claim = db.execute("SELECT run_id FROM order_events WHERE intent_id=? AND stage='resume_claimed'",
-                               (intent.intent_id,)).fetchone()
-            if claim and (not self._resume_owner or self._resume_owner[:2] != (claim[0], intent.intent_id)):
-                raise RuntimeError("其他任务正在恢复候补组合")
+            if db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND stage IN "
+                          "('resume_claimed','resume_released')", (intent.intent_id,)).fetchone():
+                raise RuntimeError("核对不能修改候补组合")
             if saved.choices or db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND stage IN "
                                            "('regular_submit','alternate_submit') LIMIT 1", (intent.intent_id,)).fetchone():
                 raise RuntimeError("候补组合已绑定或已开始提交")
-            allowed = ("submitting", "unknown", "verification") if claim else ("submitting",)
             # Only the choices may change, plus the windows narrowing to their dates.
             if (saved.kind != "alternate" or intent != replace(saved, choices=intent.choices).for_choice_dates()
                     or config.get("alternate_mode") != "multiple" or result.get("order_id")
-                    or result.get("status") not in allowed
+                    or result.get("status") != "submitting"
                     or not intent.choices or not AlternatePlan(saved, config).validate(intent.combinations)):
                 raise ValueError("候补组合超出已保存的授权范围")
             db.execute("UPDATE orders SET intent=?,updated_at=? WHERE intent_id=?",
@@ -398,53 +756,80 @@ class OrderJournal:
                        (row[3], intent.intent_id, "alternate_choices", time.time(), time.monotonic(),
                         json.dumps({"count": len(intent.combinations)})))
 
-    def record(self, intent, result):
-        if result.status not in STAGES:
+    @staticmethod
+    def _no_order_basis(facts, result):
+        if (not result.no_order or facts.unbound_choices or not facts.reserved or facts.bound or facts.official or facts.issues
+                or facts.pending or facts.queued or facts.dismissed or not facts.unresolved
+                or facts.result.status != "submitting"):
+            return ""
+        if facts.prefill_end == "prefill_official_rejected":
+            if (result.status, facts.rejection) in (("sold_out", "sold_out"), ("not_submitted", "not_on_sale")):
+                return "verifiedRejection"
+            return ""
+        if facts.prefill_end in ("prefill_click_rejected", "dispatch_stopped") and result.status == "not_submitted":
+            return "refusedBeforeDispatch" if facts.prefill_end == "prefill_click_rejected" else "stoppedBeforeDispatch"
+        if facts.attempts & FORMAL:
+            return ""
+        precheck = result.evidence.get("precheck")
+        if (result.status, precheck) in (("not_submitted", "local"), ("sold_out", "candidate_sold_out")):
+            return "localPrecheck"
+        return ""
+
+    def record(self, intent, result, *, expected_revision=None):
+        """Commit the observation separately from the last trusted official fact."""
+        if result.status not in STAGES or result.status in ("submitting", "dismissed", "alternate_pending_payment"):
             raise ValueError("未知订单状态")
         with self._ordered_transaction() as db:
-            row = db.execute("SELECT result,intent FROM orders WHERE intent_id=?", (intent.intent_id,)).fetchone()
-            if not row:
-                raise RuntimeError("订单意图尚未持久化，不能确认结果")
-            previous = json.loads(row[0])
-            saved = OrderIntent.from_dict(json.loads(row[1]))
-            if saved != intent:
+            facts = self._facts(db, intent.intent_id)
+            if facts.intent != intent:
                 raise ValueError("订单核对必须使用已保存的完整候补组合")
-            if result.status in ("pending_payment", "active", "fulfilled", "cancelled", "expired", "failed") and not (result.order_id and result.evidence.get("matched") is True):
-                result = OrderResult("unknown", "订单状态缺少匹配的订单号和页面证据")
-            if result.status in OFFICIAL_STATUSES:
-                known_id = previous.get("order_id")
-                if known_id and result.order_id != known_id:
-                    result = OrderResult("unknown", "页面订单号与原订单不一致，请继续核对原订单")
-                elif result.status in TERMINAL and not (known_id and previous.get("evidence", {}).get("matched") is True):
-                    result = OrderResult("unknown", "未绑定本次提交的订单号，不能用历史订单解除提交拦截")
-            if result.status in ("unknown", "verification") and not previous.get("order_id"):
-                # An uncertain candidate must not become a known identity on
-                # the next resume, bypassing the first-binding checks above.
-                result = replace(result, order_id="", evidence={})
-            if result.status in ("sold_out", "not_submitted"):
-                attempted = db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND stage IN "
-                                       "('regular_submit','alternate_submit','regular_confirm_attempt','resume_claimed') LIMIT 1",
-                                       (intent.intent_id,)).fetchone()
-                if not result.no_order or previous.get("order_id") or attempted or self._prefill_click_pending(db, intent.intent_id):
+            if (not facts.unresolved and facts.official not in TERMINAL and (not facts.risks() or expected_revision is None)
+                    or expected_revision is not None and facts.revision != expected_revision):
+                raise ValueError(ORDER_CHANGED)
+            previous, observed = facts.effective(), result.status
+            queue = result.evidence.get("queue") in ("queuing", "queueFailed")
+            official, verification, basis = False, "", ""
+            if observed in OFFICIAL_STATUSES:
+                match = (bool(result.order_id) and result.evidence.get("matched") is True
+                         and not facts.issues and facts.reserved and not facts.unbound_choices and not queue and not result.evidence.get("conflict")
+                         and (not facts.bound or result.order_id == facts.bound))
+                direct = intent.kind == "alternate" and facts.official == PAYMENT and observed == "fulfilled"
+                official = (match and _transition(intent.kind, facts.official, observed)
+                            and (not direct or result.evidence.get("fulfillment_verified") is True))
+                if not official:
+                    verification = "stale" if match and facts.official and observed == PAYMENT else "conflict"
+                    result = OrderResult("unknown", "官网订单证据不完整、已过期或与原订单不符，请人工核对")
+            elif observed in ("sold_out", "not_submitted"):
+                basis = self._no_order_basis(facts, result)
+                if not basis:
                     result = OrderResult("unknown", "尚未确认没有已创建的订单")
                 else:
-                    result = replace(result, evidence={**result.evidence, "no_order_basis": "before_submission"})
-            if result.status in ("unknown", "verification") and previous.get("order_id"):
-                result = replace(result, order_id=previous["order_id"], evidence=previous.get("evidence", {}))
-            unresolved = result.status not in TERMINAL
-            review = {**previous.get("review", {}), **result.review}
-            if result.status in ("unknown", "verification") and review.get("success_rate") is not None:
+                    result = replace(result, evidence={**result.evidence, "no_order_basis": basis})
+            if not facts.unresolved and not official:
+                result = previous
+            elif result.status in ("unknown", "verification"):
+                verification = verification or result.status
+                result = previous if facts.official else replace(result, order_id="", evidence={}, no_order=False)
+            review = {**previous.review, **result.review}
+            if verification and review.get("success_rate") is not None:
                 review["success_rate_status"] = "stale"
             result = replace(result, review=review)
-            updated = db.execute("UPDATE orders SET result=?,unresolved=?,updated_at=? WHERE intent_id=?", (
+            unresolved = facts.unresolved and result.status not in TERMINAL
+            db.execute("UPDATE orders SET result=?,unresolved=?,updated_at=? WHERE intent_id=?", (
                 json.dumps(result.payload(), ensure_ascii=False), int(unresolved), time.time(), intent.intent_id))
-            if updated.rowcount != 1:
-                raise RuntimeError("订单意图尚未持久化，不能确认结果")
-            official = result.status in OFFICIAL_STATUSES and bool(result.order_id and result.evidence.get("matched") is True)
-            db.execute("INSERT INTO order_events(run_id,intent_id,stage,at,monotonic,detail) "
-                       "SELECT run_id,?,'order_result',?,?,? FROM orders WHERE intent_id=?", (
-                           intent.intent_id, time.time(), time.monotonic(),
-                           json.dumps({"status": result.status, "official": official}, ensure_ascii=False), intent.intent_id))
+            detail = {"status": result.status, "official": official, "observation": observed,
+                      "verification": verification, "queue": queue or (facts.queued and not official)}
+            if facts.incomplete_history:
+                detail["incomplete_history"] = True
+            if official:
+                detail["order_id"] = result.order_id
+                if result.evidence.get("fulfillment_verified") is True:
+                    detail["fulfillment_verified"] = True
+            if basis:
+                detail["basis"] = basis
+            self._insert_event(db, facts.run, intent.intent_id, "order_result", detail)
+        if not facts.unresolved or self._scan_state == "blocked":
+            self.scan_history()
         return result
 
     def note_check(self, intent_id, status):
@@ -503,7 +888,8 @@ class OrderJournal:
         # prefer intent/stage and scan arbitrarily many later local results.
         placeholders = ",".join("?" for _ in rows)
         metadata = db.execute("""
-            SELECT o.intent_id,official.at,official.detail,latest.at,latest.detail,c.checked_at,c.status
+            SELECT o.intent_id,official.at,official.detail,latest.at,latest.detail,c.checked_at,c.status,
+                   EXISTS(SELECT 1 FROM order_events WHERE intent_id=o.intent_id AND stage=?)
             FROM orders AS o
             LEFT JOIN order_events AS official ON official.sequence=(
                 SELECT sequence FROM order_events INDEXED BY order_events_official_latest
@@ -513,11 +899,36 @@ class OrderJournal:
                 SELECT sequence FROM order_events WHERE intent_id=o.intent_id AND stage='order_result'
                 ORDER BY sequence DESC LIMIT 1)
             LEFT JOIN order_checks AS c ON c.intent_id=o.intent_id
-            WHERE o.intent_id IN (""" + placeholders + ")", [row[0] for row in rows]).fetchall()
-        by_id = {item[0]: item[1:] for item in metadata}
+            WHERE o.intent_id IN (""" + placeholders + ")", [ARCHIVE_REVIEW, *(row[0] for row in rows)]).fetchall()
+        reviewed = {item[0] for item in metadata if item[-1]}
+        by_id = {item[0]: item[1:-1] for item in metadata}
         with self._checks_guard:
             pending = {row[0]: self._pending_checks.get(row[0]) for row in rows}
-        return [self._summary(row, by_id.get(row[0], (None,) * 6), pending[row[0]]) for row in rows]
+        items = []
+        for row in rows:
+            try:
+                item = self._summary(row, by_id.get(row[0], (None,) * 6), pending[row[0]])
+            except (ValueError, TypeError, KeyError, AttributeError):
+                # Keep other risks visible when one legacy intent cannot be
+                # decoded. No revision is granted for the damaged record.
+                item = self._summary((row[0], "{}", "{}", row[3], row[4]), (None,) * 6, None)
+                item.update(history_risks=["原始订单记录不完整，请保全数据并人工核实"])
+            item["can_dismiss"] = False
+            if (item["status"] == "dismissed" and row[0] in reviewed and row[0] not in self._risks
+                    and self._scan_state in ("clear", "blocked")):
+                item["archive_reviewed"] = True
+            if row[3] or row[0] in self._risks:
+                try:
+                    facts = self._facts(db, row[0])
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    item.update(history_risks=["原始订单记录不完整，请保全数据并人工核实"])
+                    items.append(item)
+                    continue
+                item.update(facts.projection(), official_verified_at=facts.verified_at, order_id=facts.bound or None)
+                if row[3]:
+                    item["status"] = facts.effective().status
+            items.append(item)
+        return items
 
     @staticmethod
     def _summary(row, metadata, pending_check):
@@ -531,7 +942,7 @@ class OrderJournal:
             official_verified_at = official_at
         elif result.get("status") in OFFICIAL_STATUSES and result.get("order_id") and result.get("evidence", {}).get("matched") is True:
             official_status = result["status"]
-        checks = [(check_at, json.loads(check_detail).get("status"))] if check_detail is not None else []
+        checks = [(check_at, json.loads(check_detail).get("observation", json.loads(check_detail).get("status")))] if check_detail is not None else []
         if stored_at is not None:
             checks.append((stored_at, stored_status))
         if pending_check is not None:
@@ -565,6 +976,7 @@ class OrderJournal:
             params.extend(position)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self.connection() as db:
+            db.execute("BEGIN")
             rows = db.execute("SELECT intent_id,intent,result,unresolved,updated_at FROM orders" + where +
                               " ORDER BY updated_at DESC,intent_id DESC LIMIT ?", (*params, limit + 1)).fetchall()
             items = self._summaries(rows[:limit], db)
@@ -577,6 +989,7 @@ class OrderJournal:
         ):
             raise ValueError("订单标识无效。")
         with self.connection() as db:
+            db.execute("BEGIN")
             row = db.execute("SELECT intent_id,intent,result,unresolved,updated_at FROM orders WHERE intent_id=?", (intent_id,)).fetchone()
             if row is None:
                 raise ValueError("订单记录不存在。")
@@ -597,27 +1010,61 @@ class OrderJournal:
             result_status = metadata.get("status") if isinstance(metadata, dict) else None
             message = (STAGES.get(result_status, "订单页面核对结果") if stage == "order_result"
                        else EVENT_LABELS.get(stage, STAGES.get(stage, "本地处理记录")))
-            events.append({"sequence": sequence, "at": at, "stage": stage,
+            events.append({"sequence": str(sequence), "at": at, "stage": stage,
                            "scope": "official" if official else "local", "message": message})
         return {"summary": summary, "events": events, "history_complete": complete, "events_truncated": truncated}
 
-    def pending(self):
+    def review_target(self, intent_id=None):
         with self.connection() as db:
-            row = db.execute("SELECT intent,config,result,run_id,updated_at FROM orders WHERE unresolved=1").fetchone()
-        if not row:
-            return None
-        return dict(intent=json.loads(row[0]), config=json.loads(row[1]), result=json.loads(row[2]),
-                    run_id=row[3], updated_at=row[4])
+            db.execute("BEGIN")
+            if intent_id is None:
+                row = db.execute("SELECT intent_id FROM orders WHERE unresolved=1").fetchone()
+                if not row:
+                    return None
+                intent_id = row[0]
+            facts = self._facts(db, intent_id)
+            if not facts.unresolved and not facts.risks():
+                raise ValueError(ORDER_CHANGED)
+            return dict(intent=json.loads(json.dumps(asdict(facts.intent))), config=facts.config,
+                        result=facts.effective().payload(), run_id=facts.run, updated_at=facts.updated,
+                        unresolved=facts.unresolved, **facts.projection())
+
+    def pending(self):
+        return self.review_target()
+
+    def risk_page(self, limit=20, cursor=None):
+        if type(limit) is not int or not 1 <= limit <= 50 or cursor is not None and not isinstance(cursor, str):
+            raise ValueError("历史风险分页参数无效")
+        risks = self._risks
+        keys = [key for key in risks if cursor is None or key > cursor]
+        items = []
+        with self.connection() as db:
+            db.execute("BEGIN")
+            for key in keys[:limit]:
+                row = db.execute("SELECT intent_id,intent,result,unresolved,updated_at FROM orders WHERE intent_id=?",
+                                 (key,)).fetchone()
+                if row:
+                    item = self._summaries([row], db)[0]
+                    items.append({**item, "history_risks": risks[key], "can_dismiss": False})
+        return {"items": items, "next_cursor": keys[limit - 1] if len(keys) > limit else None}
 
     def pending_payment_since(self, intent_id):
         with self.connection() as db:
-            return db.execute("SELECT MIN(at) FROM order_events WHERE intent_id=? AND stage='order_result' "
-                              "AND json_extract(detail,'$.official')=1 AND json_extract(detail,'$.status')='pending_payment'",
-                              (intent_id,)).fetchone()[0]
+            row = db.execute("SELECT at FROM order_events WHERE intent_id=? AND stage='order_result' "
+                             "AND json_extract(detail,'$.official')=1 AND json_extract(detail,'$.status')='pending_payment' "
+                             "ORDER BY sequence LIMIT 1", (intent_id,)).fetchone()
+            return row[0] if row else None
 
     def claim_payment_urgent(self, intent_id, order_id):
         """Claim a reminder once while the bound order is still pending payment."""
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                facts = self._facts(db, intent_id)
+            except ValueError:
+                return False
+            if not facts.unresolved or facts.official != PAYMENT or facts.bound != order_id or facts.issues:
+                return False
             return db.execute("INSERT INTO order_events(run_id,intent_id,stage,at,monotonic,detail) "
                               "SELECT run_id,intent_id,'payment_urgent',?,?,'{}' FROM orders "
                               "WHERE intent_id=? AND unresolved=1 AND json_extract(result,'$.order_id')=? "
@@ -651,84 +1098,40 @@ class OrderJournal:
             return self._prefill_click_pending(db, intent_id) or bool(db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND stage IN ('regular_submit','alternate_submit','resume_claimed') LIMIT 1", (intent_id,)).fetchone())
 
     def revise_alternate_deadline(self, intent_id, deadline):
-        """An explicit re-selection may amend only an unsubmitted original intent."""
-        from railwatch_alternate_options import canonical_deadline, deadline_minutes
-        if not isinstance(deadline, str) or not deadline_minutes(deadline):
-            raise ValueError("请选择官网提供的截止兑现时间")
-        lease = self._try_resume_lease()
-        if lease is None:
-            raise RuntimeError("订单正在恢复，请稍后重选")
-        try:
-            with self._ordered_transaction() as db:
-                row = db.execute("SELECT intent,config,result,run_id FROM orders WHERE intent_id=? AND unresolved=1", (intent_id,)).fetchone()
-                if not row:
-                    raise ValueError("待处理订单已变化")
-                intent, config, result = json.loads(row[0]), json.loads(row[1]), json.loads(row[2])
-                review = result.get("review", {})
-                if (intent["kind"] != "alternate" or result.get("order_id") or not review.get("deadline_reselection")
-                        or db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND stage IN ('regular_submit','alternate_submit','alternate_confirm_attempt','resume_claimed') LIMIT 1", (intent_id,)).fetchone()):
-                    raise ValueError("已提交或正在处理的订单不能更改截止兑现时间，请仅核对原订单")
-                value = canonical_deadline(deadline)
-                if value not in {canonical_deadline(option) for option in review.get("deadline_options", [])}:
-                    raise ValueError("所选截止兑现时间不在已读取的官网选项中")
-                intent["deadline"] = config["alternate_deadline"] = value
-                review.update(deadline=value, success_rate=None, success_rate_status="stale", form_signature="")
-                db.execute("UPDATE orders SET intent=?,config=?,result=?,updated_at=? WHERE intent_id=?", (
-                    json.dumps(intent, ensure_ascii=False), json.dumps(config, ensure_ascii=False),
-                    json.dumps(result, ensure_ascii=False), time.time(), intent_id))
-                db.execute("INSERT INTO order_events(run_id,intent_id,stage,at,monotonic,detail) VALUES(?,?,?,?,?,?)", (
-                    row[3], intent_id, "alternate_deadline_reselected", time.time(), time.monotonic(),
-                    json.dumps({"deadline": value}, ensure_ascii=False)))
-        finally:
-            lease.close()
+        raise ValueError("核对不能修改候补截止时间，请结束风险后重新编辑并授权。")
 
-    @staticmethod
-    def _prefill_click_pending(db, intent_id):
-        """Keep ownership while an entry click may have created an order."""
-        attempts, settled = db.execute(
-            "SELECT coalesce(sum(stage='prefill_submit'),0),"
-            " coalesce(sum(stage IN ('prefill_click_rejected','prefill_official_rejected','prefill_form_opened')),0)"
-            " FROM order_events WHERE intent_id=? AND stage IN"
-            " ('prefill_submit','prefill_click_rejected','prefill_official_rejected','prefill_form_opened')",
-            (intent_id,)).fetchone()
-        return attempts > settled
+    @classmethod
+    def _prefill_click_pending(cls, db, intent_id):
+        facts = cls._facts(db, intent_id)
+        return "prefill_submit" in facts.pending or bool(facts.issues)
 
-    @staticmethod
-    def _confirmation_pending(db, intent_id):
-        """True while a confirmation click may have reached the official page.
-
-        Only a click WebDriver refused before dispatch is recorded as rejected,
-        so every other attempt keeps the one-confirmation guarantee.
-        """
-        attempts, rejected = db.execute(
-            "SELECT coalesce(sum(stage='alternate_confirm_attempt'),0), coalesce(sum(stage='alternate_confirm_rejected'),0)"
-            " FROM order_events WHERE intent_id=? AND stage IN ('alternate_confirm_attempt','alternate_confirm_rejected')",
-            (intent_id,)).fetchone()
-        return attempts > rejected
+    @classmethod
+    def _confirmation_pending(cls, db, intent_id):
+        return "alternate_confirm_attempt" in cls._facts(db, intent_id).pending
 
     def alternate_confirmation_started(self, intent_id):
         with self.connection() as db:
             return self._confirmation_pending(db, intent_id)
 
-    def dismiss(self, intent_id):
+    def dismiss(self, intent_id, expected_revision=None):
         """Archive a user-dismissed review without claiming any official outcome."""
         lease = self._try_resume_lease()
         if lease is None:
             raise RuntimeError("订单正在恢复处理中，请等待任务结束后再操作。")
         try:
             with self._ordered_transaction() as db:
-                row = db.execute("SELECT run_id,result FROM orders WHERE intent_id=? AND unresolved=1", (intent_id,)).fetchone()
-                if not row:
-                    raise ValueError("待核对记录已变化，请刷新后重试。")
-                previous = json.loads(row[1])
-                if previous.get("status") not in ("unknown", "verification"):
-                    raise ValueError("仅可结束结果不明或需人工核验的记录；待支付订单请继续处理。")
+                facts = self._facts(db, intent_id)
+                if not facts.can_dismiss:
+                    raise ValueError("官网订单、排队或尝试仍需核对，不能归档。")
+                if expected_revision != facts.revision:
+                    raise ValueError(ORDER_CHANGED)
+                previous = facts.result.payload()
                 result = OrderResult("dismissed", "用户结束本地核对，官方订单状态未改变",
                                      order_id=previous.get("order_id", ""), evidence=previous.get("evidence", {}))
                 db.execute("UPDATE orders SET result=?,unresolved=0,updated_at=? WHERE intent_id=?",
                            (json.dumps(result.payload(), ensure_ascii=False), time.time(), intent_id))
                 db.execute("INSERT INTO order_events(run_id,intent_id,stage,at,monotonic,detail) VALUES(?,?,?,?,?,?)",
-                           (row[0], intent_id, "dismissed", time.time(), time.monotonic(), '{"user_confirmed":true}'))
+                           (facts.run, intent_id, "dismissed", time.time(), time.monotonic(), '{"user_confirmed":true}'))
         finally:
             lease.close()
 
@@ -816,30 +1219,31 @@ class OrderJournal:
                            json.dumps(detail or {}, ensure_ascii=False))).lastrowid
 
     def mark(self, run_id, stage, intent_id="", detail=None):
+        if intent_id and stage in (ARCHIVE_REVIEW, "submitting", "order_result", "dismissed", "resume_claimed", "resume_released"):
+            raise ValueError("请通过订单事务写入此事件")
         with self._ordered_transaction() as db:
-            if stage in ("prefill_submit", "regular_submit", "alternate_submit", "regular_confirm_attempt", "alternate_confirm_attempt"):
-                kind = "alternate" if stage.startswith("alternate_") else "regular"
-                if self._unbound_kind(db, intent_id) != kind:
+            if stage in ATTEMPTS:
+                if self._unbound_kind(db, intent_id) != ("alternate" if stage.startswith("alternate_") else "regular"):
                     raise RuntimeError("提交意图已失效或已绑定官网订单号，请仅核对原订单")
-            if stage == "prefill_submit":
-                started = db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND"
-                                     " (stage IN ('regular_submit','alternate_submit') OR (stage='resume_claimed' AND run_id<>?)) LIMIT 1",
-                                     (intent_id, run_id)).fetchone()
-                if started or self._prefill_click_pending(db, intent_id):
-                    raise RuntimeError("预填点击已尝试或意图不可用，请先核对原订单")
-            if stage in ("prefill_click_rejected", "prefill_official_rejected", "prefill_form_opened"):
-                if not self._prefill_click_pending(db, intent_id):
-                    raise RuntimeError("没有待结算的预填购票点击")
-            if stage == "alternate_confirm_attempt":
-                submitted = db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND stage='alternate_submit'", (intent_id,)).fetchone()
-                if not submitted or self._confirmation_pending(db, intent_id):
-                    raise RuntimeError("候补确认已尝试或意图无效，请仅核对原订单")
-            if stage == "alternate_confirm_rejected":
-                if not self._confirmation_pending(db, intent_id):
-                    raise RuntimeError("没有可撤回的候补确认尝试")
-            if stage in ("regular_submit", "alternate_submit"):
-                if db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND (stage IN ('regular_submit','alternate_submit') OR (stage='resume_claimed' AND run_id<>?)) LIMIT 1", (intent_id, run_id)).fetchone():
-                    raise RuntimeError("提交已开始或由其他恢复任务持有，请核对原订单")
+                self._require_clear(db, selecting=intent_id if stage == "alternate_quiet_confirm" else None)
+                facts = self._facts(db, intent_id)
+                if (not facts.reserved or facts.issues or facts.run != run_id or facts.official or facts.queued or facts.result.status != "submitting"
+                        or db.execute("SELECT 1 FROM order_events WHERE intent_id=? AND stage IN "
+                                      "('resume_claimed','resume_released')", (intent_id,)).fetchone()):
+                    raise RuntimeError("原执行授权已失效，请仅核对")
+                if stage in facts.attempts:
+                    raise RuntimeError("提交已开始，请仅核对原订单")
+                if stage == "prefill_submit" and facts.attempts or stage in FORMAL and facts.unbound_choices:
+                    raise RuntimeError("候选已尝试或组合尚未绑定")
+                if stage.endswith("_confirm_attempt") and stage.replace("_confirm_attempt", "_submit") not in facts.pending:
+                    raise RuntimeError("缺少本次表单提交")
+            if stage in RECEIPTS:
+                detail = detail or {}
+                target = _receipt_target(stage, detail)
+                facts = self._facts(db, intent_id)
+                if (not facts.unresolved or target not in ATTEMPTS or facts.official
+                        or facts.pending.get(target) != (detail.get("marker_sequence"), run_id)):
+                    raise RuntimeError("尝试标记与回执不匹配，禁止解除未决")
             sequence = self._insert_event(db, run_id, intent_id, stage, detail)
             if stage == "alternate_form":
                 db.execute("UPDATE orders SET result=json_set(result,'$.review',json(?)) WHERE intent_id=?",

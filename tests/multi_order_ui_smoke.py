@@ -32,7 +32,7 @@ def main():
                "state": state_to_payload(RailWatchState.initial()), "date_policy": {"presale_window_days": 15},
                "seat_capabilities": public_seat_capabilities(), "data_dir": "离线演示目录",
                "data_dir_writable": True, "chrome_version": "本地夹具", "core_available": True}
-    summary = {"intent_id": "offline-multi", "order_id": "E123456", "kind": "alternate", "train_code": "G101",
+    summary = {"intent_id": "offline-multi", "order_revision": "9007199254740993-test", "can_dismiss": False, "order_id": "E123456", "kind": "alternate", "train_code": "G101",
                "date": config["date"], "from_station": "北京", "to_station": "上海", "seat": "二等座",
                "status": "active", "official_status": "active", "official_verified_at": 1791086400,
                "updated_at": 1791086400, "last_checked_at": 1791086400, "observing": False,
@@ -64,7 +64,7 @@ def main():
           if(name==='saveConfig'){config=payload.config;localStorage.setItem('qa-config',JSON.stringify(config));return config;}
           if(name==='saveTripDraft')return {schema_version:1,revision:payload.revision,saved_at:Date.now()/1000,config:payload.config};
           if(name==='stopMonitor'){qa.observe(false);return structuredClone(runtime.state);}
-          if(name==='continueOrder'){qa.observe(true);return structuredClone(runtime.state);}
+          if(name==='continueOrder'){qa.review=payload;qa.observe(true);return structuredClone(runtime.state);}
           return {};
         },
         stageDraft:()=>{},onEvent:fn=>{listener=fn;return ()=>{}},onConfirmRequest:()=>()=>{},onUpdateState:()=>()=>{},
@@ -183,7 +183,10 @@ def main():
                 capture(f"order-{width}-{theme}.png")
                 button("停止本地核对")
                 wait.until(lambda d: "当前未持续核对" in d.find_element("tag name", "body").text)
+                assert "重选截止" not in driver.find_element("tag name", "body").text
                 button("继续核对")
+                assert driver.execute_script("return qa.review") == {
+                    "intent_id": "offline-multi", "order_revision": "9007199254740993-test"}
                 wait.until(lambda d: "正在持续核对兑现状态" in d.find_element("tag name", "body").text)
                 assert driver.execute_script("return qa.commands.filter(n=>['stopMonitor','continueOrder'].includes(n))") == ["stopMonitor", "continueOrder"]
     finally:

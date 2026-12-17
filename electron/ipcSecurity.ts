@@ -121,7 +121,7 @@ export function getCommandConfirmation(command: RailWatchCommandName, payload: R
   if (command === "dismissOrder") {
     return {
       title: "结束本次核对",
-      message: "结束后可重新启动监控，并保留本地历史记录。此操作不会取消12306订单；如曾提交或手动下单，请先在官方页面核对并处理。是否继续？",
+      message: `结束意图 ${payload.intent_id} 的本地核对并保留历史。此操作不会取消12306订单，请先在官网核实。是否继续？`,
     };
   }
   if (command === "clearLocalData") {
@@ -155,12 +155,13 @@ export function getCommandConfirmation(command: RailWatchCommandName, payload: R
         `自动提交：${config.auto_submit ? "开" : "关"}；自动候补：${config.auto_alternate ? "开" : "关"}`,
         config.alternate_mode === "multiple" ? `候补清单：最多${config.alternate_max_combinations ?? 5}个已配置组合、3个日期，合并为一个订单`
           : "候补清单：首个可用组合",
+        ...(config.auto_submit ? ["仅本次授权自动提交并确认与上述行程完全一致的普通单核对信息。"] : []),
         ...(config.auto_alternate ? [
           `截止兑现时间：${config.alternate_deadline || "未选择"}（提交前核对官网选项）`,
           config.alternate_accept_new_trains ? `接受新增列车：开启；${Array.isArray(config.alternate_new_train_windows)
             ? config.alternate_new_train_windows.filter(isRecord).map(w => `${w.date} ${w.start_hour}点–${w.end_hour}点`).join("；") : "未设置时段"}；区间包含同城站，席别同候补方案，票价不高于预付款`
             : "接受新增列车：关闭",
-          "自动确认官网静音车厢提示和候补提交确认；待支付时通知你完成预付款。",
+          "仅本次授权自动确认官网静音车厢提示和候补提交确认，限二等座静音提示与上述截止时间的标准条款。预付款须本人完成。",
         ] : []),
         config.order_watch_enabled === false ? "持续订单核对：关闭" : `持续订单核对：开启，生效后每${config.order_watch_interval_seconds ?? 60}秒核对；可停止`,
         "确认后按上述配置启动。核验和支付仍需在官方页面完成。",

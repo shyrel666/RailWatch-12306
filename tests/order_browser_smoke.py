@@ -10,12 +10,38 @@ from unittest.mock import Mock, patch
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from gui_12306_0 import TicketMonitor
-from railwatch_bridge import CHROMEDRIVER_PATH
+from railwatch_bridge import CHROMEDRIVER_PATH, RailWatchBridge
 from railwatch_order_page import OrderPage, ConfirmationOutcome
 from railwatch_orders import OrderIntent, OrderJournal, OrderResult
 from railwatch_task import MonitorTask, TaskCancelled, guard_browser
 from selenium.webdriver.remote.command import Command
 from railwatch_submit_flow import SubmitFlow
+
+
+def assert_passive_recovery(case, intent):
+    with tempfile.TemporaryDirectory() as folder:
+        bridge = RailWatchBridge(folder, event_callback=Mock())
+        try:
+            bridge._notify_async = bridge._start_monitor_heartbeat = Mock()
+            bridge.driver = case.driver
+            bridge.order_journal.begin("saved", intent, {"auto_submit": True, "auto_alternate": True})
+            bridge._task = MonitorTask({})
+            case.driver.execute_script("window.reviewClicks=0;document.addEventListener('click',()=>reviewClicks++,true)")
+            url = case.driver.current_url
+            reader = OrderPage(case.driver, allow_fixture=True)
+            with (patch("railwatch_bridge.OrderPage", return_value=reader),
+                  patch.object(reader, "result", wraps=reader.result) as read,
+                  patch.object(bridge.order_journal, "claim_resume") as claim,
+                  patch.object(case.driver, "get") as navigate):
+                bridge._resume_order_worker(bridge._task, bridge.order_journal.pending())
+                read.assert_called_once()
+                claim.assert_not_called()
+                navigate.assert_not_called()
+            case.assertEqual(case.driver.current_url, url)
+            case.assertEqual(case.driver.execute_script("return reviewClicks"), 0)
+            case.assertFalse(bridge.order_journal.submission_started(intent.intent_id))
+        finally:
+            bridge.notification_service.close()
 
 
 class OrderBrowserTests(unittest.TestCase):
@@ -160,6 +186,110 @@ class OrderBrowserTests(unittest.TestCase):
     def js(self, script, *args):
         return self.driver.execute_script(script, *args)
 
+    def test_same_origin_conf_and_hot_header_identity(self):
+        import hashlib
+        from railwatch_trip_check import account_identity, ACCOUNT_CONF_JS
+        user = "fixture.123"
+        digest = hashlib.sha256(user.encode()).hexdigest()
+        self.js("document.body.dataset.railwatchFixtureUser=arguments[0]", user)
+        self.assertIsNone(account_identity(self.driver))
+        self.assertEqual(account_identity(self.driver, allow_fixture=True), digest)
+        # Run the production script with a local fetch double. No railway traffic.
+        def probe(login="Y", username=user, *, hot=False, origin="https://kyfw.12306.cn",
+                  header=None, ok=True, page_login="Y", hang=False):
+            return self.driver.execute_async_script("""
+                const [script, login, user, hot, origin, header, ok, pageLogin, hang, done]=arguments;
+                const calls=[], loc={origin, protocol:'https:'};
+                const page={isLogin:pageLogin,getUserName:header,nameShow:'测试'};
+                const a=document.createElement('a');
+                a.innerText='测试';document.body.append(a);
+                const dom={querySelectorAll:()=>header?[a]:[]};
+                const fetch=async(url,opts)=>{
+                  calls.push([url,opts.method,opts.mode,opts.credentials,opts.redirect,!!opts.signal]);
+                  if(hang) return new Promise(()=>{});
+                  return {ok,json:async()=>({data:{is_login:login,user_name:user,name:'测试'}})};
+                };
+                const run=new Function('location','window','document','fetch',
+                  'return function(){'+script+'}')(loc,page,dom,fetch);
+                run(hot,false,id=>{a.remove();done([id,calls])});
+            """, ACCOUNT_CONF_JS, login, username, hot, origin, header, ok, page_login, hang)
+        self.assertEqual(probe(), [digest, [["/otn/login/conf", "POST", "same-origin", "same-origin", "error", True]]])
+        self.assertEqual(probe(hot=True, header=user), [digest, []])
+        self.assertNotEqual(probe(hot=True, header="changed")[0], digest)
+        self.assertEqual(probe(hot=True, header=user, page_login="N"), [None, []])
+        self.assertEqual(probe(origin="https://other.invalid"), [None, []])
+        for kwargs in ({"login":"N"}, {"username":" "}, {"header":"changed"}, {"ok":False}, {"hang":True}):
+            self.assertIsNone(probe(**kwargs)[0])
+
+    def test_classic_login_header_and_hot_account_request_count(self):
+        import hashlib
+        from railwatch_trip_check import ACCOUNT_CONF_JS
+        native = self.driver.execute_async_script
+        # Exercise the actual script on the classic page with a same-origin
+        # transport double. Keep a single timeline of requests, markers and clicks.
+        def execute(script, *args):
+            if script != ACCOUNT_CONF_JS:
+                return native(script, *args)
+            return native("""
+              const [script,args,done]=arguments;
+              const loc={origin:'https://kyfw.12306.cn', protocol:'https:',href:window.testURL};
+              const fetch=async(url,opts)=>{
+                events.push(opts.method+' '+url);
+                return {ok:true,json:async()=>({data:{is_login:'Y',user_name:'test-id',name:'测试'}})};
+              };
+              new Function('location','fetch','return function(){'+script+'}')(loc,fetch)(...args,done);
+            """, script, list(args))
+
+        for prefix, after_submit in [("", ""), ("您好，", ""), ("您好, ", "您好，请登录"),
+                                     ("您好 ", "已换号"), ("您好，", "登录"), ("您好，", "请登录")]:
+            with self.subTest(prefix=prefix, after_submit=after_submit), tempfile.TemporaryDirectory() as folder:
+                self.setUp()
+                self.js("""
+                  window.testURL='https://kyfw.12306.cn/otn/leftTicket/init';
+                  window.events=[];
+                  document.body.insertAdjacentHTML('beforeend','<a id="login_user"></a>');
+                  el('login_user').innerText=arguments[0]+'测试';
+                  document.addEventListener('click',event=>{
+                    const id=event.target.id;
+                    if(id==='book'){
+                      events.push(id);window.testURL='https://kyfw.12306.cn/otn/confirmPassenger/initDc';
+                    }
+                    if(id==='submitOrder_id'){
+                      events.push(id);
+                      if(arguments[1]) el('login_user').innerText=arguments[1];
+                    }
+                    if(id==='qr_submit_id')events.push(id);
+                  },true);
+                """, prefix, after_submit)
+                monitor, task, hit = self.monitored_order(folder, False)
+                task.config["auto_submit"] = task.confirmed = True
+                task.checked_account = hashlib.sha256(b"test-id").hexdigest()
+                bridge = RailWatchBridge(folder, event_callback=Mock())
+                self.addCleanup(bridge.notification_service.close)
+                bridge.driver, bridge._task = self.driver, task
+                bridge._handle_human_action = Mock(side_effect=lambda _: task.cancel.set())
+                monitor.execution_allowed = lambda kind: bridge._authorization_current(task, self.driver, kind)
+                monitor.verify_account = lambda kind: bridge._execution_allowed(task, self.driver, kind)
+                mark = monitor.order_page.mark
+                def track(stage, detail=None):
+                    if stage in ("regular_submit", "regular_confirm_attempt"):
+                        self.js("events.push(arguments[0])", stage)
+                    return mark(stage, detail)
+                monitor.order_page.mark = track
+                with patch.object(self.driver, "execute_async_script", side_effect=execute):
+                    monitor._execute_order(hit)
+                post = "POST /otn/login/conf"
+                timeline = self.js("return events")
+                if not after_submit:
+                    self.assertEqual(timeline.count(post), 2, timeline)
+                self.assertEqual(timeline[:5], [post, "book", post, "regular_submit", "submitOrder_id"])
+                if after_submit:
+                    self.assertTrue(task.cancel.is_set())
+                    self.assertNotIn("regular_confirm_attempt", timeline)
+                    self.assertNotIn("qr_submit_id", timeline)
+                else:
+                    self.assertEqual(timeline[5:], ["regular_confirm_attempt", "qr_submit_id"])
+
     def test_delivered_confirmation_survives_button_replacement_and_never_replays(self):
         self.driver.find_element("id", "book").click()
         self.driver.find_element("id", "submitOrder_id").click()
@@ -189,6 +319,95 @@ class OrderBrowserTests(unittest.TestCase):
         self.js("document.querySelector('#J-order-payment').prepend(document.createTextNode('您没有待支付订单'))")
         self.assertFalse(self.page.result(self.intent, submitted=True, allow_empty=True).no_order)
 
+    def test_same_standard_prompts_cannot_be_accepted_during_recovery(self):
+        self.js("el('submitOrder_id').onclick()")
+        self.assertTrue(self.page.snapshot()["confirmation"])
+        assert_passive_recovery(self, self.intent)
+        self.setUp()
+        self.install_alternate_confirmation()
+        self.js("el('alternate-confirmation').style.display='block'")
+        self.assertTrue(self.page.snapshot()["dialogs"])
+        assert_passive_recovery(self, self.intent)
+
+    def test_initdc_nested_online_seats_whitelist(self):
+        self.js("""
+        el('book').click(); el('submitOrder_id').click();
+        const root=el('checkticketinfo_id');
+        el('dialog').className='dhtmlx_window_active';
+        root.id='content_checkticketinfo_id';
+        root.querySelector('.up-box-hd').innerHTML=
+          '<h3>已查到车票，请核对以下信息</h3><a id="close_checkticketdialog_id">关闭</a>';
+        el('qr_submit_id').innerText='确定';
+        el('seat_select').nextElementSibling.id='sy_ticket_num_id';
+        el('sy_ticket_num_id').innerText='本次余票充足。';
+        el('seat_select').innerHTML='<div id="id-seat-sel">选座喽<span>已选座 <b>0</b>/1</span>'+
+          '<div id="erdeng1">窗<a>A</a><a>B</a><a>C</a>过道<a>D</a><a>F</a>窗</div></div>'+
+          '<p>*如果本次列车剩余席位无法满足您的选座需求，系统将自动为您分配席位。</p>';
+        window.initialDialog=el('dialog').innerHTML;
+        """)
+        for change, ok in [
+            ("", True),
+            ("closeBtn.removeAttribute('id');closeBtn.className='up-close';closeBtn.innerText=''", True),
+            ("root.querySelector('h3').innerText='确认车票信息';el('id-seat-sel').firstChild.data='选座服务'", True),
+            ("el('sy_ticket_num_id').innerText='尊敬的旅客，本次列车您选择的席别尚有余票，系统将随机为您申请席位。'", True),
+            ("root.id='';el('dialog').id='checkticketinfo_id'", True),
+            ("el('erdeng1').id='yideng1'", False),
+            ("el('erdeng1').querySelector('a').innerText='E'", False),
+            ("el('id-seat-sel').querySelector('b').innerText='2'", False),
+            ("el('seat_select').insertAdjacentHTML('beforeend','<input type=checkbox>')", False),
+            ("el('seat_select').insertAdjacentHTML('beforeend','<input>')", False),
+            ("el('sy_ticket_num_id').append('静音车厢')", False),
+            ("el('erdeng1').querySelector('a').setAttribute('role','checkbox')", False),
+            ("el('seat_select').append('选座服务条款变更')", False),
+            ("el('seat_select').lastChild.append('儿童票须知')", False),
+            ("closeBtn.innerText='登录'", False),
+            ("el('qr_submit_id').innerText='同意'", False),
+            ("el('dialog').append('行程风险提示')", False),
+            ("root.append('未知风险')", False),
+            ("root.insertAdjacentHTML('afterend','<div class=up-box>其他提示</div>')", False),
+        ]:
+            with self.subTest(change=change):
+                self.js("""
+                  const outer=document.querySelector('.dhtmlx_window_active');
+                  outer.id='dialog';outer.innerHTML=window.initialDialog;
+                  const root=el('content_checkticketinfo_id'),closeBtn=el('close_checkticketdialog_id');
+                """ + change)
+                self.assertEqual(self.page._regular_prompt_matches(self.page.confirmation_button(), self.intent), ok)
+        self.assertEqual(self.js("return fixture.confirmClicks"), 0)
+
+    def test_initdc_nested_online_seats_confirms_once(self):
+        self.js("""
+          const submit=el('submitOrder_id').onclick;
+          el('submitOrder_id').onclick=()=>{
+            submit();
+            el('dialog').className='dhtmlx_window_active';
+            el('checkticketinfo_id').id='content_checkticketinfo_id';
+            el('seat_select').nextElementSibling.innerText=
+              '*如果本次列车剩余席位无法满足您的选座需求，系统将自动为您分配席位。';
+            el('seat_select').innerHTML='<div id="erdeng1">选座服务 已选座 0/1 窗<a>A</a>过道<a>F</a>窗</div>';
+          };
+        """)
+        self.assertEqual(self.start_order("regular").status, "pending_payment")
+        self.assertEqual(self.js("return [fixture.regularClicks,fixture.confirmClicks]"), [1, 1])
+
+    def test_regular_confirmation_is_a_single_exact_prompt_or_hands_off(self):
+        for change in ("root.querySelector('.up-box-hd').innerText+='！'",
+                       "root.querySelectorAll('td')[1].innerText='一等座'",
+                       "root.querySelectorAll('td')[2].innerText='学生票'",
+                       "root.querySelectorAll('td')[3].innerText='李四'",
+                       "root.append('另有行程冲突')",
+                       "root.insertAdjacentHTML('beforeend','<input type=checkbox>')",
+                       "root.querySelectorAll('td')[5].innerText='123456789012345678'",
+                       "root.querySelector('#ticketInfo_id').append(' G999')",
+                       "root.insertAdjacentHTML('afterend','<div class=modal>附加提示</div>')"):
+            with self.subTest(change=change):
+                self.setUp()
+                self.js("const submit=el('submitOrder_id').onclick; el('submitOrder_id').onclick=()=>{"
+                        "submit(); const root=el('checkticketinfo_id');" + change + "};")
+                self.assertEqual(self.start_order("regular").status, "verification")
+                self.page.result(self.intent, submitted=True)
+                self.assertEqual(self.js("return [fixture.regularClicks,fixture.confirmClicks]"), [1, 0])
+
     def test_regular_order_verified_once_then_payment_observed(self):
         result = self.page.regular(self.driver.find_element("id", "book"), self.intent)
         self.assertEqual((result.status, result.order_id), ("pending_payment", "E123456"))
@@ -209,6 +428,7 @@ class OrderBrowserTests(unittest.TestCase):
         journal = OrderJournal(Path(directory) / "orders.sqlite3")
         monitor = TicketMonitor(self.driver, config, stop_check=task.cancel.is_set,
                                 order_journal=journal, run_id=task.run_id)
+        monitor.execution_allowed = lambda kind: True
         monitor.order_page.allow_fixture = True
         book = self.driver.find_element("id", "candidate" if alternate else "book")
         monitor.alternate_flow.find_alternate_button = lambda row, seat: book
@@ -560,8 +780,6 @@ class OrderBrowserTests(unittest.TestCase):
           const submit=el('submitOrder_id').onclick;
           el('submitOrder_id').onclick=()=>setTimeout(()=>{
             submit();
-            el('dialog').insertAdjacentHTML('afterbegin',
-              '<h3>请核对以下信息</h3><table><tr><th>姓名</th></tr><tr><td>张三</td></tr></table>');
             el('qr_submit_id').innerText='确认';
           }, 11000);
         """)
@@ -569,7 +787,7 @@ class OrderBrowserTests(unittest.TestCase):
         self.assertEqual(result.status, "pending_payment")
         self.assertEqual(self.js("return [fixture.regularClicks,fixture.confirmClicks]"), [1, 1])
 
-    def test_confirmation_dom_replacement_is_retried_automatically(self):
+    def test_confirmation_dom_replacement_requires_manual_review(self):
         original_button = self.page.button
         replaced = []
         def button(selectors):
@@ -584,8 +802,8 @@ class OrderBrowserTests(unittest.TestCase):
             return found
         self.page.button = button
         result = self.page.regular(self.driver.find_element("id", "book"), self.intent)
-        self.assertEqual(result.status, "pending_payment")
-        self.assertEqual(self.js("return [fixture.regularClicks,fixture.confirmClicks]"), [1, 1])
+        self.assertIn(result.status, ("unknown", "verification"))
+        self.assertEqual(self.js("return [fixture.regularClicks,fixture.confirmClicks]"), [1, 0])
 
     def test_priced_seat_and_official_train_station_suffixes_submit_once(self):
         self.js("""
@@ -724,7 +942,7 @@ class OrderBrowserTests(unittest.TestCase):
             e.preventDefault();fixture.confirmClicks++;root.style.display='none';fixture.record();
           };
         """, delay)
-        self.intent = replace(self.intent, kind="alternate", deadline="开车前60分钟")
+        self.intent = replace(self.intent, kind="alternate", deadline="开车前1小时")
 
     def test_official_alternate_confirmation_matches_deadline_and_confirms_once(self):
         for delay in (0, 200):
@@ -739,11 +957,19 @@ class OrderBrowserTests(unittest.TestCase):
                 self.assertEqual(stages.count("alternate_submit"), 1)
                 self.assertEqual(stages.count("alternate_confirm_attempt"), 1)
 
+    def test_dzp_close_and_equivalent_official_deadline(self):
+        self.install_alternate_confirmation()
+        self.js("document.querySelector('.dzp-confirm .txt-default').innerText='开车前 60 分钟'")
+        self.assertEqual(self.start_order("alternate").status, "pending_payment")
+        self.assertEqual(self.js("return [fixture.alternateClicks,fixture.confirmClicks]"), [1, 1])
+
     def test_changed_alternate_confirmation_or_form_requires_review(self):
         for mutation in (
             "document.querySelector('.dzp-confirm .txt-default').innerText='开车前2小时'",
             "document.querySelector('.dzp-confirm .modal-tit').innerText='其他提示'",
             "document.querySelector('.dzp-confirm .msg-info').append('额外条件')",
+            "document.querySelector('.dzp-confirm .msg-info').insertAdjacentHTML('beforeend','<input type=checkbox>')",
+            "document.querySelector('.dzp-confirm .modal-ft').append(document.createElement('button'))",
             "document.querySelector('.dzp-confirm a.ok').setAttribute('aria-disabled','true')",
             "el('alternate-confirmation').after(el('alternate-confirmation').cloneNode(true))",
             "el('dialog').innerText='请完成人脸核验';show('dialog')",
@@ -759,7 +985,7 @@ class OrderBrowserTests(unittest.TestCase):
                 self.assertEqual(result.status, "verification")
                 self.assertEqual(self.js("return [fixture.alternateClicks,fixture.confirmClicks]"), [1, 0])
 
-    def test_covered_alternate_confirmation_is_retried_once_it_can_be_clicked(self):
+    def test_covered_alternate_confirmation_is_not_retried(self):
         self.install_alternate_confirmation()
         # A transient mask makes chromedriver refuse the click before dispatch.
         self.js("""fixture.onAlternateConfirmShown=()=>{
@@ -770,10 +996,10 @@ class OrderBrowserTests(unittest.TestCase):
         stages = []
         self.page.mark = lambda stage, detail=None: stages.append(stage)
         result = self.page.alternate(self.driver.find_element("id", "candidate"), self.intent)
-        self.assertEqual((result.status, result.order_id), ("pending_payment", "E123456"))
-        self.assertEqual(self.js("return [fixture.alternateClicks,fixture.confirmClicks]"), [1, 1])
-        self.assertGreaterEqual(stages.count("alternate_confirm_rejected"), 1)
-        self.assertEqual(stages.count("alternate_confirm_attempt") - stages.count("alternate_confirm_rejected"), 1)
+        self.assertEqual(result.status, "verification")
+        self.assertEqual(self.js("return [fixture.alternateClicks,fixture.confirmClicks]"), [1, 0])
+        self.assertEqual(stages.count("alternate_confirm_rejected"), 1)
+        self.assertEqual(stages.count("alternate_confirm_attempt"), 1)
 
     def test_delivered_alternate_confirmation_with_lost_ack_is_not_repeated(self):
         self.install_alternate_confirmation()
@@ -958,10 +1184,12 @@ class OrderBrowserTests(unittest.TestCase):
         def button(selectors):
             found = original_button(selectors)
             if found and selectors == ("#qr_submit_id",):
+                native_click = found.click
                 def click():
-                    found.click()
+                    native_click()
                     raise TimeoutError("Response lost after server acceptance")
-                return Mock(click=click)
+                found.click = click
+                return found
             return found
         self.page.button = button
         result = self.page.regular(self.driver.find_element("id", "book"), self.intent)
@@ -983,10 +1211,12 @@ class OrderBrowserTests(unittest.TestCase):
         def button(selectors):
             found = original_button(selectors)
             if found and selectors == ("#qr_submit_id",):
+                native_click = found.click
                 def click():
-                    found.click()
+                    native_click()
                     raise TimeoutError("Acknowledgement lost while confirmation remains visible")
-                return Mock(click=click)
+                found.click = click
+                return found
             return found
         self.page.button = button
         result = self.page.regular(self.driver.find_element("id", "book"), self.intent)
@@ -1017,10 +1247,12 @@ class OrderBrowserTests(unittest.TestCase):
         def button(selectors):
             found = original_button(selectors)
             if found and selectors == ("#submitOrder_id",):
+                native_click = found.click
                 def click():
-                    state["stopped"] = True  # 停止落在提交之后、弹窗渲染之前
-                    found.click()
-                return Mock(click=click)
+                    native_click()
+                    state["stopped"] = True  # 停止落在提交之后、确认之前
+                found.click = click
+                return found
             return found
         self.page.button = button
         messages = []
@@ -1030,7 +1262,7 @@ class OrderBrowserTests(unittest.TestCase):
         self.assertEqual(self.js("return [fixture.regularClicks,fixture.confirmClicks]"), [1, 0])
         self.assertIn("已停止后续操作", result.reason)
 
-    def test_swallowed_native_click_dispatches_confirmation_automatically(self):
+    def test_swallowed_native_click_never_synthesizes_a_second_dispatch(self):
         self.js("fixture.mode='normal'")
         original_poll = self.page.poll
         self.page.poll = lambda predicate, timeout=10: original_poll(
@@ -1040,13 +1272,14 @@ class OrderBrowserTests(unittest.TestCase):
             found = original_button(selectors)
             # The official dialog is up, but the confirm click is swallowed.
             if found and selectors == ("#qr_submit_id",):
-                return Mock(click=lambda: None)
+                found.click = lambda: None
             return found
         self.page.button = button
+        self.page.RESULT_UNKNOWN_TIMEOUT = .2
         self.page.reconcile = Mock()
         result = self.page.regular(self.driver.find_element("id", "book"), self.intent)
-        self.assertEqual(result.status, "pending_payment")
-        self.assertEqual(self.js("return [fixture.regularClicks,fixture.confirmClicks]"), [1, 1])
+        self.assertIn(result.status, ("verification", "unknown"))
+        self.assertEqual(self.js("return [fixture.regularClicks,fixture.confirmClicks]"), [1, 0])
         self.assertIn("orders.html", self.driver.current_url)
         self.page.reconcile.assert_not_called()
 

@@ -108,12 +108,19 @@ class PagingCorrectnessTests(unittest.TestCase):
             self.assertEqual(journal.history_page(status="submitting")["items"], [])
             self.assertEqual(len(journal.history_page(status="pending_payment")["items"]), 1)
             journal.record(intent, OrderResult("unknown"))
-            journal.dismiss(intent.intent_id)
+            with self.assertRaises(ValueError):
+                journal.dismiss(intent.intent_id, journal.pending()["order_revision"])
+            journal.record(intent, OrderResult("cancelled", order_id="E1", evidence={"matched": True}))
+            second = OrderIntent("regular", "1462", intent.date, "北京", "上海", "硬座", ("测试",))
+            journal.begin("run2", second, {})
+            journal.record(second, OrderResult("unknown"))
+            journal.dismiss(second.intent_id, journal.pending()["order_revision"])
             restored = OrderJournal(journal.filename)
             self.assertEqual(restored.history_page(status="pending_payment")["items"], [])
             self.assertEqual(restored.history_page(status="unknown")["items"], [])
             item = restored.history_page(status="dismissed")["items"][0]
-            self.assertEqual(item["official_status"], "pending_payment")
+            self.assertIsNone(item["official_status"])
+            self.assertEqual(restored.history_page(status="cancelled")["items"][0]["official_status"], "cancelled")
             self.assertFalse(item["recovery_required"])
 
     def test_tied_timestamps_all_pages_and_status_filters_have_no_gaps_or_duplicates(self):
@@ -156,6 +163,7 @@ class PagingCorrectnessTests(unittest.TestCase):
             path = Path(directory) / "history.sqlite3"
             journal = OrderJournal(path)
             seed_history(journal, 30)
+            journal.scan_history()  # Include risk projections on the same synthetic legacy rows.
             expected = journal.history_page()
             with journal.connection() as db:
                 for name in ("orders_history_sort", "orders_history_status_sort", "order_events_official_latest"):

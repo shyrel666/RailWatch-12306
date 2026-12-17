@@ -337,6 +337,7 @@ class TicketMonitorLogicTests(unittest.TestCase):
         from railwatch_order_page import OrderPage
         from test_orders import intent
         page = OrderPage(Mock())
+        page.submission_allowed = lambda: True
         page.snapshot = lambda: {"formReady": True}
         page.result = lambda *a, **k: __import__('railwatch_orders').OrderResult("unknown")
         page.prepare_people = lambda _: False
@@ -501,6 +502,7 @@ class TicketMonitorLogicTests(unittest.TestCase):
                 order_journal=OrderJournal(Path(tmp) / "orders.sqlite3"), run_id="test",
                 on_order=lambda *args: orders.append(args), human_action_callback=humans.append, on_hit=hits.append)
             monitor.alternate_flow.try_alternate_order = Mock(return_value=OrderResult("pending_payment", order_id="E123456", evidence={"matched": True}))
+            monitor.execution_allowed = lambda kind: True
             self.assertTrue(monitor._execute_order(("G101", "二等座", "候补", Mock(), Mock(), "alternate")))
             self.assertEqual(orders[-1][1].status, "pending_payment")
             self.assertEqual(hits, [])
@@ -517,6 +519,7 @@ class TicketMonitorLogicTests(unittest.TestCase):
                 order_journal=OrderJournal(Path(tmp) / "orders.sqlite3"), run_id="test",
                 on_order=lambda *args: orders.append(args), human_action_callback=humans.append, on_hit=hits.append)
             monitor.alternate_flow.try_alternate_order = Mock(return_value=OrderResult("unknown", no_order=False))
+            monitor.execution_allowed = lambda kind: True
             self.assertTrue(monitor._execute_order(("G101", "二等座", "候补", Mock(), Mock(), "alternate")))
             self.assertEqual(orders[-1][1].status, "unknown")
             self.assertEqual(hits, [])
@@ -532,7 +535,8 @@ class TicketMonitorLogicTests(unittest.TestCase):
             monitor = TicketMonitor(Mock(), CONFIG, log_callback=lambda _: None,
                 order_journal=OrderJournal(Path(tmp) / "orders.sqlite3"), run_id="test",
                 on_order=lambda *args: orders.append(args), human_action_callback=humans.append, on_hit=hits.append)
-            monitor.alternate_flow.try_alternate_order = Mock(return_value=OrderResult("not_submitted", no_order=True))
+            monitor.alternate_flow.try_alternate_order = Mock(return_value=OrderResult("not_submitted", no_order=True, evidence={"precheck": "local"}))
+            monitor.execution_allowed = lambda kind: True
             self.assertTrue(monitor._execute_order(("G101", "二等座", "候补", Mock(), Mock(), "alternate")))
             self.assertEqual(orders[-1][1].status, "not_submitted")
             self.assertEqual(hits, [])
@@ -549,6 +553,7 @@ class TicketMonitorLogicTests(unittest.TestCase):
                 order_journal=OrderJournal(Path(tmp) / "orders.sqlite3"), run_id="test",
                 on_order=lambda *args: orders.append(args), human_action_callback=humans.append, on_hit=hits.append)
             monitor.alternate_flow.try_alternate_order = Mock(return_value=OrderResult("verification", no_order=False))
+            monitor.execution_allowed = lambda kind: True
             self.assertTrue(monitor._execute_order(("G101", "二等座", "候补", Mock(), Mock(), "alternate")))
             self.assertEqual(orders[-1][1].status, "verification")
             self.assertEqual(hits, [])

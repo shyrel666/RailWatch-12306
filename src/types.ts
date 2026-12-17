@@ -178,6 +178,7 @@ export type RailWatchStatus = {
   human_action?: HumanActionPayload | null;
   activity?: TaskActivity;
   order?: OrderStage;
+  history_scan?: HistoryScan;
   task?: { run_id?: string; status?: string; sequence?: number; started_at?: number; target_at?: number | null; next_query_at?: number | null };
   run_id?: string;
   phase: string;
@@ -203,7 +204,16 @@ export type PrefillProgress = {
     status: string; confirmed: boolean; bound: boolean }[];
 };
 
-export type OrderStage = {
+type HistoryScan = { state: "pending" | "failed" | "blocked" | "clear"; count: number | null };
+type OrderPermissions = {
+  order_revision?: string;
+  can_dismiss?: boolean;
+  history_risks?: string[];
+  verification?: string;
+  last_observation?: string;
+};
+export type OrderStage = OrderPermissions & {
+  official_status?: OfficialOrderStatus | null;
   review?: AlternateReview;
   status: string;
   stage?: string;
@@ -255,7 +265,8 @@ export type AlternateOptionsResult = { snapshot: AlternateReview | null; warning
 /** M5 read models. A missing official ID/time is null, not guessed from history. */
 export type OfficialOrderStatus = "pending_payment" | "active" | "fulfilled" | "cancelled" | "expired" | "failed";
 
-export type OrderHistorySummary = {
+export type OrderHistorySummary = OrderPermissions & {
+  archive_reviewed?: boolean;
   review?: AlternateReview;
   deadline?: string;
   new_train_windows?: NewTrainWindow[];
@@ -281,7 +292,7 @@ export type OrderHistorySummary = {
 };
 
 export type OrderTimelineEvent = {
-  sequence: number;
+  sequence: number | string;
   at: number;
   stage: string;
   scope: "local" | "official";
@@ -289,6 +300,7 @@ export type OrderTimelineEvent = {
 };
 
 export type OrderHistoryPage = {
+  history_scan?: HistoryScan;
   items: OrderHistorySummary[];
   next_cursor: string | null;
 };

@@ -1,6 +1,5 @@
 import { AlternateReview } from "./AlternateReview";
 import { PaymentMeta } from "./PaymentMeta";
-import { canonicalDeadline } from "../lib/alternateOptions";
 import { useEffect, useState, type ReactNode } from "react";
 import { Button, Drawer, Select } from "antd";
 import { ArrowRight, ChevronRight, History, Info, ListFilter, ReceiptText, RefreshCw, SearchX } from "lucide-react";
@@ -13,7 +12,7 @@ type Tone = "go" | "wait" | "stop" | "info" | "neutral";
 type Group = "attention" | "active" | "ended";
 
 const statusLabels: Record<string, string> = {
-  submitting: "正在提交", pending_payment: "待支付", active: "候补已生效",
+  history_risk: "历史风险", submitting: "正在提交", pending_payment: "待支付", active: "候补已生效",
   fulfilled: "购票成功", unknown: "结果待核对", verification: "需要核验",
   dismissed: "本地核对已结束", cancelled: "官方已取消", expired: "已过期",
   failed: "候补兑现失败", sold_out: "无票", not_submitted: "未提交",
@@ -36,7 +35,7 @@ const groups: { id: Group; title: string; tone: Tone }[] = [
 
 const filterOption = (value: string) => ({ value, label: statusLabels[value] });
 const filterOptions = [
-  { value: "all", label: "全部状态" },
+  { value: "all", label: "全部状态" }, filterOption("history_risk"),
   { label: "需要处理", title: "需要处理", options: ["pending_payment", "verification", "unknown"].map(filterOption) },
   { label: "进行中", title: "进行中", options: ["submitting", "active"].map(filterOption) },
   { label: "已结束", title: "已结束", options: ["fulfilled", "failed", "cancelled", "expired", "sold_out", "not_submitted", "dismissed"].map(filterOption) },
@@ -88,6 +87,7 @@ function statusLabel(status: string, kind?: OrderHistorySummary["kind"]) {
 const kindLabel = (item: OrderHistorySummary) => item.kind === "alternate" ? "候补订单" : "普通订单";
 
 function officialSummary(item: OrderHistorySummary, short = false) {
+  if (item.archive_reviewed && item.official_status) return `上次官网记录为${statusLabel(item.official_status, item.kind)}，未更新官网状态`;
   if (!item.official_status) return "尚无匹配的官方状态证据";
   if (item.official_status === "active") return item.observing
     ? "候补已生效；正在持续核对兑现状态"
@@ -102,6 +102,7 @@ const pendingPayment = (item: OrderHistorySummary) =>
 // official status is newer evidence than an unresolved local result, and a
 // dismissed record only keeps its last official observation, which may be stale.
 function nextStep(item: OrderHistorySummary): string | null {
+  if (item.history_risks?.length) return `本地意图 ${item.intent_id} · ${item.history_risks.join("、")}。请打开官网订单详情后继续核对。`;
   if (item.status === "dismissed" || (item.official_status && finalOfficial.has(item.official_status))) return null;
   if (pendingPayment(item)) return item.kind === "alternate"
     ? "请立即在 12306 官方页面完成预付款，支付后候补才生效" : "请尽快在 12306 官方页面完成支付";
@@ -218,7 +219,7 @@ function OrderRow({ item, actions }: { item: OrderHistorySummary; actions: React
       {item.order_id ? <span className="mono">{item.order_id}</span> : null}
     </span>
     <span className="order-row-status">
-      <span className={"order-status-text " + (statusTones[status] ?? "neutral")}><i className="lamp" aria-hidden="true" />{statusLabel(status, item.kind)}</span>
+      <span className={"order-status-text " + (statusTones[status] ?? "neutral")}><i className="lamp" aria-hidden="true" />{item.archive_reviewed ? "已人工复核" : statusLabel(status, item.kind)}</span>
       <small>{official ? `官方确认${item.official_verified_at === null ? "" : ` · ${shortTime(item.official_verified_at)}`}`
         : `本地记录 · ${shortTime(item.updated_at)}`}</small>
     </span>
@@ -263,9 +264,12 @@ export function OrderCenterPage({ runCommand, busy }: { runCommand: CommandRunne
   const [refreshRevision, setRefreshRevision] = useState(0);
   const [failedKey, setFailedKey] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
-  const [replacementDeadline, setReplacementDeadline] = useState<string | undefined>();
+  const stopping = useRailWatchStore(state => state.status.task?.status === "stopping");
+  const scan = useRailWatchStore(state => state.status.history_scan);
   const activity = useRailWatchStore(state => state.status.activity);
   const monitoring = useRailWatchStore(state => state.status.monitoring);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const currentRevision = useRailWatchStore(state => state.status.order?.order_revision);
   const orderUpdated = useRailWatchStore(state => state.status.order?.updated_at);
   const today = useBeijingToday();
   const key = pageKey(cursor, statusFilter);
@@ -299,23 +303,37 @@ export function OrderCenterPage({ runCommand, busy }: { runCommand: CommandRunne
     void read();
     const timer = monitoring ? window.setInterval(() => void read(), 5000) : null;
     return () => { current = false; if (timer !== null) window.clearInterval(timer); };
-  }, [runCommand, cursor, statusFilter, key, orderUpdated, monitoring, refreshRevision]);
+  }, [runCommand, cursor, statusFilter, key, orderUpdated, currentRevision, monitoring, scan?.state, scan?.count, refreshRevision]);
 
-  const showDetail = async (intentId: string) => {
-    const result = await runCommand<OrderHistoryDetail>("orderDetail", { intent_id: intentId });
-    if (result) { setDetail(result); setReplacementDeadline(undefined); }
+  const closeDetail = () => {
+    setOpenId(null);
+    setDetail(null);
   };
+  useEffect(() => {
+    if (!openId) return;
+    let current = true;
+    void runCommand<OrderHistoryDetail>("orderDetail", { intent_id: openId }).then(result => {
+      if (current) setDetail(result || null);
+    }, () => { if (current) setDetail(null); });
+    return () => { current = false; };
+  }, [openId, runCommand, monitoring, currentRevision, scan?.count, refreshRevision]);
   const refresh = () => {
-    setCursor(null); setDetail(null); setRefreshing(true);
+    setCursor(null); closeDetail(); setRefreshing(true);
     setFailedKey(null);
     setRefreshRevision(value => value + 1);
   };
   const perform = (key: string, command: string, payload?: Record<string, unknown>) => {
     setPending(key);
-    void (payload ? runCommand(command, payload) : runCommand(command)).then(refresh).finally(() => setPending(null));
+    const finish = () => {
+      setPending(null);
+      setRefreshRevision(value => value + 1);
+    };
+    void (payload ? runCommand(command, payload) : runCommand(command)).then(finish, finish);
   };
   const filterBy = (value: string | null) => { setStatusFilter(value); setCursor(null); };
-  const canReview = (item: OrderHistorySummary) => item.recovery_required && !monitoring && activity?.state !== "busy";
+  const canReview = (item: OrderHistorySummary) => !failed && !loading && (item.recovery_required || Boolean(item.history_risks?.length))
+    && item.intent_id && item.order_revision && !monitoring && !stopping && !pending && activity?.state !== "busy";
+  const target = (item: OrderHistorySummary) => ({ intent_id: item.intent_id, order_revision: item.order_revision });
   const focusBrowserAction = <Button size="small" loading={busy === "focusBrowser"}
     onClick={() => void runCommand("focusBrowser")}>切到受控浏览器</Button>;
 
@@ -324,9 +342,9 @@ export function OrderCenterPage({ runCommand, busy }: { runCommand: CommandRunne
     {item.observing ? <Button size="small" loading={pending === "stop:" + item.intent_id}
       onClick={() => perform("stop:" + item.intent_id, "stopMonitor")}>停止本地核对</Button> : null}
     {canReview(item) ? <Button size="small" type="primary" loading={pending === "continue:" + item.intent_id}
-      onClick={() => perform("continue:" + item.intent_id, "continueOrder", { intent_id: item.intent_id })}>继续核对</Button> : null}
+      onClick={() => perform("continue:" + item.intent_id, "continueOrder", target(item))}>继续核对</Button> : null}
     <Button size="small" type={compact ? "text" : "default"} icon={<History size={13} aria-hidden="true" />}
-      onClick={() => void showDetail(item.intent_id)}>查看时间线</Button>
+      onClick={() => setOpenId(item.intent_id)}>查看时间线</Button>
   </>;
 
   const grouped = groups.map(group => ({ ...group, items: page.items.filter(item => orderGroup(item) === group.id) }))
@@ -334,11 +352,21 @@ export function OrderCenterPage({ runCommand, busy }: { runCommand: CommandRunne
   const attention = grouped.find(group => group.id === "attention")?.items.length ?? 0;
   const openedSummary = detail?.summary;
   const latestSummary = openedSummary && page.items.find(item => item.intent_id === openedSummary.intent_id
-    && item.updated_at > openedSummary.updated_at);
+    && (item.updated_at > openedSummary.updated_at ||
+        (item.order_revision && openedSummary.order_revision && /^\d+-/.test(item.order_revision)
+         && /^\d+-/.test(openedSummary.order_revision)
+         && BigInt(item.order_revision.split("-")[0]) > BigInt(openedSummary.order_revision.split("-")[0]))));
   const summary = latestSummary ?? openedSummary;
+  const samePermission = summary && page.items.some(item => item.intent_id === summary.intent_id
+    && item.order_revision === summary.order_revision && item.can_dismiss === true);
   const detailStep = summary ? nextStep(summary) : null;
 
+  const historyScan = page.history_scan ?? scan;
   return <div className="order-center">
+    {historyScan && historyScan.state !== "clear" ? <p role="alert" className="order-callout wait">
+      历史订单检查{historyScan.count === null ? "未完成" : `发现 ${historyScan.count} 项风险`}。新交易、常规安装与清除已暂停。请保全数据并逐项核对。无当前未决时可使用保留数据的应用内更新。超过查询期的错归档请保留同单终态凭证，退出应用后按独立人工复核流程处理。
+      <Button size="small" onClick={() => filterBy("history_risk")}>查看历史风险</Button>
+    </p> : null}
     <header className="order-toolbar">
       <p className="order-summary" aria-live="polite">
         {loading ? "正在读取…" : hasCurrentPage && page.items.length ? <><span><strong>{page.items.length}</strong> 条订单</span>
@@ -372,14 +400,14 @@ export function OrderCenterPage({ runCommand, busy }: { runCommand: CommandRunne
       </section>)}
 
     {!loading && !failed && (cursor || page.next_cursor) ? <nav className="order-pager" aria-label="订单分页">
-      {cursor ? <Button onClick={() => { setCursor(null); setDetail(null); }}>回到最新</Button> : null}
-      {page.next_cursor ? <Button onClick={() => { setCursor(page.next_cursor); setDetail(null); }}>
+      {cursor ? <Button onClick={() => { setCursor(null); closeDetail(); }}>回到最新</Button> : null}
+      {page.next_cursor ? <Button onClick={() => { setCursor(page.next_cursor); closeDetail(); }}>
         下一页<ChevronRight size={14} aria-hidden="true" /></Button> : null}
     </nav> : null}
 
     <Drawer
       open={Boolean(detail)}
-      onClose={() => setDetail(null)}
+      onClose={closeDetail}
       size={520}
       className="order-drawer"
       title={summary ? <span className="order-drawer-title">
@@ -390,10 +418,10 @@ export function OrderCenterPage({ runCommand, busy }: { runCommand: CommandRunne
       footer={summary && (detailStep || canReview(summary)) ? <div className="order-drawer-actions">
         {detailStep ? focusBrowserAction : null}
         {canReview(summary) ? <Button type="primary" loading={pending === "continue:" + summary.intent_id}
-          onClick={() => perform("continue:" + summary.intent_id, "continueOrder", { intent_id: summary.intent_id })}>继续处理／核对</Button>
+          onClick={() => perform("continue:" + summary.intent_id, "continueOrder", target(summary))}>继续核对</Button>
           : null}
-        {canReview(summary) && ["unknown", "verification"].includes(summary.status) ? <Button loading={pending === "dismiss:" + summary.intent_id}
-          onClick={() => perform("dismiss:" + summary.intent_id, "dismissOrder", { intent_id: summary.intent_id })}>
+        {canReview(summary) && samePermission && summary.can_dismiss === true ? <Button loading={pending === "dismiss:" + summary.intent_id}
+          onClick={() => perform("dismiss:" + summary.intent_id, "dismissOrder", target(summary))}>
           结束本地核对（不取消官方订单）</Button> : null}
       </div> : null}
     >
@@ -415,20 +443,10 @@ export function OrderCenterPage({ runCommand, busy }: { runCommand: CommandRunne
           <h3>候补条件</h3>
           <AlternateReview review={summary.review} deadline={summary.deadline} windows={summary.new_train_windows} />
         </div> : null}
-        {canReview(summary) && !summary.order_id && summary.review?.deadline_reselection ?
-          <div className="order-reselect" role="group" aria-label="重选截止兑现时间">
-            <strong>重选截止兑现时间</strong>
-            <p>原截止时间不在当前官网选项中或未能回读。选择本次官网提供的选项后，将继续原方案。</p>
-            <div className="order-reselect-controls">
-              <Select aria-label="原候补截止兑现时间" placeholder="选择本次官网选项" value={replacementDeadline}
-                options={[...new Set((summary.review.deadline_options ?? []).map(canonicalDeadline))].map(value => ({ value, label: value }))}
-                onChange={setReplacementDeadline} />
-              <Button type="primary" disabled={!replacementDeadline || Boolean(busy)} loading={pending === "reselect:" + summary.intent_id}
-                onClick={() => perform("reselect:" + summary.intent_id,
-                "continueOrder", { intent_id: summary.intent_id, alternate_deadline: replacementDeadline })}>保存截止选项并继续原方案</Button>
-            </div>
-          </div> : null}
-        {summary.status === "dismissed" ? <p className="order-callout"><Info size={14} aria-hidden="true" />已结束本地核对；此操作不等于取消官方订单。</p> : null}
+        {summary.review?.deadline_reselection ? <p className="order-callout">核对不会更改截止时间。解除风险后请回到行程设置修改并重新授权。</p> : null}
+        {summary.status === "dismissed" ? <p className="order-callout"><Info size={14} aria-hidden="true" />
+          {summary.archive_reviewed ? "已凭独立终态凭证人工复核，原官网记录已保留。" :
+            summary.history_risks?.length ? "该记录曾被本地归档，官网订单风险仍未解除。" : "已结束本地核对。官网订单不会因此取消。"}</p> : null}
         {!detail.history_complete ? <p className="order-callout" role="status"><Info size={14} aria-hidden="true" />历史事件不完整；缺失的时间不会推测补齐。</p> : null}
         {detail.events_truncated ? <p className="order-callout" role="status"><Info size={14} aria-hidden="true" />仅显示最近 500 条事件，更早记录仍保存在本地。</p> : null}
         <div className="order-detail-block">

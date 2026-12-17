@@ -61,8 +61,18 @@ el('submitOrder_id').onclick=()=>{
  fixture.regularClicks++;
  if(fixture.mode==='timeout')return;
  if(fixture.mode==='verification'){el('dialog').innerText='请完成人脸核验';show('dialog');return;}
-  el('dialog').innerHTML='<a id="qr_submit_id" class="btn92s" href="javascript:">确认</a>';show('dialog');
- if(fixture.preferenceEnabled) el('dialog').innerHTML+='<select id="seat_preference"><option>B</option><option>A</option><option>C</option><option>F</option></select>';
+ const seat=el('seatType_0')?.selectedOptions[0]?.textContent.split('（')[0].trim()||'二等座';
+ el('dialog').classList.remove('modal');
+ el('dialog').innerHTML=`<div class="up-box" id="checkticketinfo_id">
+ <div class="up-box-hd">请核对以下信息<a class="close" title="关闭" href="javascript:;"></a></div>
+ <div class="up-box-bd">
+ <div id="ticketInfo_id">2026-09-10（周四）<strong>G101</strong>次 北京站（08:00开）—上海站（12:50到）</div>
+ <table class="table-c"><tr><th>序号</th><th>席别</th><th>票种</th><th>姓名</th><th>证件类型</th><th>证件号码</th></tr>
+ <tr><td>1</td><td>${seat}</td><td>成人票</td><td>张三</td><td>居民身份证</td><td>1101***********123</td></tr></table>
+ <div id="seat_select"></div><p>*系统将随机为您申请席位，暂不支持自选席位。</p>
+ <div class="lay-btn"><a id="back_edit_id" class="btn92">返回修改</a>
+ <a id="qr_submit_id" class="btn92s" href="javascript:">确认</a></div></div></div>`;show('dialog');
+ if(fixture.preferenceEnabled) el('seat_select').innerHTML='<select id="seat_preference"><option>B</option><option>A</option><option>C</option><option>F</option></select>';
  el('qr_submit_id').onclick=()=>{fixture.confirmClicks++;fixture.seatPreference=el('seat_preference')?.value;record();};
 };
 el('toPayBtn').onclick=e=>{e.preventDefault();fixture.alternateClicks++;if(fixture.mode==='timeout')return;record();};

@@ -11,13 +11,13 @@ beforeEach(() => railwatchStore.setState({ status: { ...defaultStatus } }));
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 const summary: OrderHistorySummary = {
-  intent_id: "intent-1", order_id: "E123", kind: "alternate", train_code: "D21",
+  intent_id: "intent-1", order_revision: "rev", order_id: "E123", kind: "alternate", train_code: "D21",
   date: "2026-09-24", from_station: "北京", to_station: "上海", seat: "二等座",
   status: "active", official_status: "active", official_verified_at: 1790200000,
   updated_at: 1790200001, last_checked_at: 1790200000, observing: false, recovery_required: true,
 };
 
-test("reselects a deadline on the same unsubmitted intent and resumes explicitly", async () => {
+test("only reconciles the saved order and cannot reselect its deadline", async () => {
   const item = { ...summary, order_id: null, status: "verification", official_status: null,
     review: { deadline_reselection: true, deadline_options: ["开车前20分钟", "开车前1小时"] } };
   const runCommand = vi.fn(async (command: string) => command === "orderHistory" ?
@@ -25,10 +25,10 @@ test("reselects a deadline on the same unsubmitted intent and resumes explicitly
       { summary: item, events: [], history_complete: true } : undefined) as CommandRunner;
   render(<OrderCenterPage runCommand={runCommand} busy={null} />);
   await userEvent.click(await screen.findByRole("button", { name: "查看时间线" }));
-  await userEvent.click(screen.getByRole("combobox", { name: "原候补截止兑现时间" }));
-  await userEvent.click(await screen.findByText("开车前20分钟", { selector: ".ant-select-item-option-content" }));
-  await userEvent.click(screen.getByRole("button", { name: "保存截止选项并继续原方案" }));
-  expect(runCommand).toHaveBeenCalledWith("continueOrder", { intent_id: "intent-1", alternate_deadline: "开车前20分钟" });
+  expect(screen.queryByRole("combobox", { name: "原候补截止兑现时间" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /结束本地核对/ })).toBeNull();
+  await userEvent.click(screen.getAllByRole("button", { name: "继续核对" }).at(-1)!);
+  expect(runCommand).toHaveBeenCalledWith("continueOrder", { intent_id: "intent-1", order_revision: "rev" });
 });
 
 test("history distinguishes official status, local observation, and incomplete events", async () => {
@@ -44,6 +44,34 @@ test("history distinguishes official status, local observation, and incomplete e
   await userEvent.click(screen.getByRole("button", { name: "查看时间线" }));
   expect(await screen.findByText(/历史事件不完整/)).toBeTruthy();
   expect(vi.mocked(runCommand).mock.calls.some(([command]) => command === "continueOrder")).toBe(false);
+});
+
+test("a historical risk remains reviewable by its own identity without unlocking dismissal", async () => {
+  const item = { ...summary, status: "dismissed", recovery_required: false, can_dismiss: false,
+    history_risks: ["缺少可信终态"] };
+  const runCommand = vi.fn(async (command: string) => command === "orderHistory"
+    ? { items: [item], next_cursor: null, history_scan: { state: "blocked", count: 1 } }
+    : command === "orderDetail" ? { summary: item, events: [], history_complete: true } : undefined) as CommandRunner;
+  render(<OrderCenterPage runCommand={runCommand} busy={null} />);
+  await userEvent.click(await screen.findByText("查看历史风险"));
+  expect(runCommand).toHaveBeenCalledWith("orderHistory", { limit: 20, cursor: null, status: "history_risk" });
+  await userEvent.click(await screen.findByRole("button", { name: "查看时间线" }));
+  const drawer = within(await screen.findByRole("dialog"));
+  expect(drawer.getByText(/官网订单风险仍未解除/)).toBeTruthy();
+  expect(drawer.queryByRole("button", { name: /结束本地核对/ })).toBeNull();
+  await userEvent.click(drawer.getByRole("button", { name: "继续核对" }));
+  expect(runCommand).toHaveBeenCalledWith("continueOrder", { intent_id: item.intent_id, order_revision: item.order_revision });
+});
+
+test("independent archive review is local and has no transaction or dismissal action", async () => {
+  const item = { ...summary, status: "dismissed", recovery_required: false, archive_reviewed: true };
+  const runCommand = vi.fn(async (command: string) => command === "orderHistory" ?
+    { items: [item], next_cursor: null } : { summary: item, events: [], history_complete: true }) as CommandRunner;
+  render(<OrderCenterPage runCommand={runCommand} busy={null} />);
+  expect(await screen.findByText("已人工复核")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "查看时间线" }));
+  expect(await screen.findByText(/已凭独立终态凭证人工复核/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /继续核对|结束本地核对/ })).toBeNull();
 });
 
 test("terminal history remains read only", async () => {

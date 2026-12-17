@@ -384,6 +384,14 @@ export function createRailWatchStore() {
       const current = get().status.task?.run_id;
       if (incoming && get().retiredRuns.includes(incoming)) return;
       if (incoming && incoming === current && (status.task?.sequence ?? 0) < (get().status.task?.sequence ?? 0)) return;
+      const before = get().status.order;
+      const after = status.order;
+      if (before?.intent?.intent_id && before.intent.intent_id === after?.intent?.intent_id &&
+          before.order_revision && after.order_revision) {
+        const oldSeq = before.order_revision.split("-")[0];
+        const newSeq = after.order_revision.split("-")[0];
+        if (/^\d+$/.test(oldSeq) && /^\d+$/.test(newSeq) && BigInt(newSeq) < BigInt(oldSeq)) return;
+      }
       const changed = Boolean(incoming && incoming !== current);
       const samePrefill = Boolean(status.prefill?.run_id && status.prefill.run_id === get().status.prefill?.run_id);
       const orderResolved = Boolean(status.order?.order_id && !status.order.recovery_required &&

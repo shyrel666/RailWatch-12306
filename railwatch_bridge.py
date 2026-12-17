@@ -98,7 +98,7 @@ from railwatch_time import (
 from railwatch_orders import OrderJournal, OrderIntent, OrderResult, STAGES
 from railwatch_order_page import OrderPage
 from railwatch_prefill import PrefillAdapter, PrefillFallback, prefill_eligible_reason
-from railwatch_trip_check import describe_trip, read_existing_orders, trip_conflicts
+from railwatch_trip_check import account_identity, describe_trip, read_existing_orders, trip_conflicts
 from railwatch_cleanup import checked_data_path, release_orphan_browsers, reset_directory
 
 try:
@@ -314,6 +314,7 @@ def state_to_payload(state: RailWatchState) -> dict:
         "summary": state.summary(),
         "task": dict(state.task),
         "order": dict(state.order),
+        "history_scan": dict(state.history_scan),
         "human_action": dict(state.human_action) or None,
         "prefill": dict(state.prefill) or None,
         "prefill_notice": state.prefill_notice or None,
@@ -417,12 +418,13 @@ class RailWatchBridge:
         self._observing_intent_id: Optional[str] = None
         self._order_next_check_at = None
         self._order_check_failures = 0
+        self.state = replace(self.state, history_scan=self.order_journal.history_scan)
         pending = self.order_journal.pending()
         if pending:
             stage = "alternate_pending_payment" if pending["result"]["status"] == "pending_payment" and pending["intent"]["kind"] == "alternate" else pending["result"]["status"]
-            self.state = replace(self.state, order={**pending["result"], "stage": stage, "label": STAGES[stage], "intent": pending["intent"], "recovery_required": True},
-                                 phase=AppPhase.ORDER, human_action={"title": "需要核对订单", "message": "发现未完成订单，请继续处理并核对官方订单"},
-                                 status_message="发现未完成订单，请继续处理并核对官方订单", risk_level="warning")
+            self.state = replace(self.state, order={**pending["result"], **self._permissions(pending), "stage": stage, "label": STAGES[stage], "intent": pending["intent"], "recovery_required": True},
+                                 phase=AppPhase.ORDER, human_action={"title": "需要核对订单", "message": "发现未完成订单，请在官网打开订单详情后继续核对"},
+                                 status_message="发现未完成订单，请在官网打开订单详情后继续核对", risk_level="warning")
             self._refresh_prefill_progress(pending["run_id"])
         self._monitor_last_tick = 0.0
         self._monitor_heartbeat_thread: Optional[threading.Thread] = None
@@ -443,7 +445,18 @@ class RailWatchBridge:
                     "run_id": task.run_id if task else None, "operation": operation,
                     "unresolved_order": bool(self.order_journal.pending()), "checked_at": time.time()}
 
-    def prepare_shutdown(self, purpose: str, *, deadline=None) -> dict:
+    def _installation_clear(self, preserve_data):
+        # Only the internal NSIS update or Squirrel.Mac supplies this capability.
+        # An independent installer, incomplete scan or live order stays gated.
+        if preserve_data is True and self.order_journal.history_scan["state"] == "blocked":
+            return self.order_journal.pending() is None
+        try:
+            self.order_journal.require_clear()
+            return True
+        except Exception:
+            return False
+
+    def prepare_shutdown(self, purpose: str, *, deadline=None, preserve_data=False) -> dict:
         """Close admission under the task lock before stopping or installing."""
         if purpose not in ("quit", "install"):
             raise ValueError("无效的退出准备类型。")
@@ -462,6 +475,8 @@ class RailWatchBridge:
             activity = self.task_activity()
             if purpose == "install" and (activity["state"] != "idle" or activity["unresolved_order"]):
                 return {"ready": False, "reason": "有活动任务或未完成订单，更新已推迟。", "activity": activity}
+            if purpose == "install" and not self._installation_clear(preserve_data):
+                return refused("历史订单检查未通过，请先逐项核对。")
             self._admission_closed = True
         ready = False
         try:
@@ -501,7 +516,7 @@ class RailWatchBridge:
             with self._task_lock:
                 activity = self.task_activity()
                 if (not self._admission_closed or not remaining() or activity["state"] != "idle"
-                        or (purpose == "install" and activity["unresolved_order"])):
+                        or (purpose == "install" and (activity["unresolved_order"] or not self._installation_clear(preserve_data)))):
                     return {"ready": False, "reason": "准备超时、任务未释放或仍有未完成订单。", "activity": activity}
                 ready = True
                 return {"ready": True, "activity": activity}
@@ -1593,13 +1608,15 @@ class RailWatchBridge:
         config = validate_config(raw_config)
         config.pop("_confirmed_dates", None)  # A previous task's snapshot cannot constrain a new confirmation.
         if self.order_journal.pending():
-            raise RuntimeError("存在待支付或待核对订单，请点击继续处理，不能重复启动提交。")
+            raise RuntimeError("存在待支付或待核对订单，请点击继续核对，不能重复启动提交。")
+        if config.get("auto_submit") or config.get("auto_alternate"):
+            self.order_journal.require_clear()
         from railwatch_config_contract import automation_config_issue
         issue = automation_config_issue(config)
         if issue:
             raise ValueError(issue)
         confirmation = self._automation_confirmation(config)
-        if confirmation and not confirmed:
+        if confirmation and confirmed is not True:
             return confirmation
         if self.notification_credentials_pending:
             self.log(KEYCHAIN_PENDING_HINT, "WARN")
@@ -1612,6 +1629,7 @@ class RailWatchBridge:
                 raise ValueError("执行日期已变化，请重新核对启动摘要。")
             config["_confirmed_dates"] = tuple(actual_dates)
             task = MonitorTask(config, target, started_at=requested_at)
+            task.confirmed = confirmed is True
             from railwatch_rehearsal import public_trip
             self.order_journal.mark(task.run_id, "target_sale", detail={"target_at": target, "trip": public_trip(config)})
             # Publish ownership only after the required startup record succeeds.
@@ -1625,17 +1643,24 @@ class RailWatchBridge:
             threading.Thread(target=lambda: self._finish_task(task), name="railwatch-task-finalizer", daemon=True).start()
             return state_to_payload(self.state)
 
-    def dismiss_order(self, intent_id: str, confirmed: bool = False) -> dict:
+    @staticmethod
+    def _permissions(target):
+        return {key: target[key] for key in ("order_revision", "can_dismiss", "official_status",
+                                           "last_observation", "verification", "history_risks")}
+
+    def dismiss_order(self, intent_id: str, confirmed: bool = False, *, order_revision=None) -> dict:
         with self._task_lock:
             if self._admission_closed or self._release_unknown or self.is_monitoring or self._browser_busy:
                 raise RuntimeError("请等待当前监控或浏览器任务退出后再结束核对。")
             pending = self.order_journal.pending()
             if not pending or not intent_id or pending["intent"]["intent_id"] != intent_id:
                 raise ValueError("待核对记录已变化，请刷新后重试。")
-            if not confirmed:
+            if not pending["can_dismiss"] or pending["order_revision"] != order_revision:
+                raise ValueError("ORDER_INTENT_CHANGED：订单仍受保护或已变化，请刷新。")
+            if confirmed is not True:
                 return {"requires_confirmation": True, "title": "结束本次核对",
                         "message": "结束后可重新启动监控，并保留本地历史记录。此操作不会取消12306订单；如曾提交或手动下单，请先在官方页面核对并处理。是否继续？"}
-            self.order_journal.dismiss(intent_id)
+            self.order_journal.dismiss(intent_id, order_revision)
             self._task = None
             self.state = replace(self.state, human_action={})
             self.state = replace(self.state, order={}, task={}, monitoring=False,
@@ -1647,7 +1672,11 @@ class RailWatchBridge:
             return result
 
     def order_history(self, limit: int = 20, cursor: Optional[str] = None, status: Optional[str] = None) -> dict:
-        page = self.order_journal.history_page(limit=limit, cursor=cursor, status=status)
+        if self.order_journal.history_scan["state"] == "failed":
+            self.order_journal.scan_history()
+        page = (self.order_journal.risk_page(limit, cursor) if status == "history_risk" else
+                self.order_journal.history_page(limit=limit, cursor=cursor, status=status))
+        page["history_scan"] = self.order_journal.history_scan
         for item in page["items"]:
             item["observing"] = item["intent_id"] == self._observing_intent_id
             item["next_check_at"] = self._order_next_check_at if item["observing"] else None
@@ -1661,22 +1690,18 @@ class RailWatchBridge:
         detail["summary"]["check_failures"] = self._order_check_failures if detail["summary"]["observing"] else 0
         return detail
 
-    def continue_order(self, intent_id: Optional[str] = None, alternate_deadline=None, *, admission=None) -> dict:
-        """Resume only the saved intent; never replay an uncertain submission."""
+    def continue_order(self, intent_id=None, *, order_revision=None, admission=None, **extra) -> dict:
+        """Authorize one read of this local identity, never a saved execution."""
+        if extra or not isinstance(intent_id, str) or not intent_id.strip() or not isinstance(order_revision, str):
+            raise ValueError("仅允许指定待核对意图和版本，请刷新。")
         with self._task_lock:
             if self._admission_closed or self._release_unknown or self.is_monitoring or self._browser_busy:
-                raise RuntimeError("请等待当前浏览器任务退出后再继续处理")
-            pending = self.order_journal.pending()
-            if not pending:
-                raise ValueError("没有待处理订单")
-            if intent_id is not None and (not isinstance(intent_id, str) or pending["intent"]["intent_id"] != intent_id):
-                raise ValueError("待核对订单已变化，请刷新历史后重试。")
-            if alternate_deadline is not None:
-                if not intent_id:
-                    raise ValueError("重选截止兑现时间须指定原订单")
-                self.order_journal.revise_alternate_deadline(intent_id, alternate_deadline)
-                pending = self.order_journal.pending()
-            task = MonitorTask(pending["config"])
+                raise RuntimeError("请等待当前浏览器任务退出后再继续核对")
+            pending = self.order_journal.review_target(intent_id)
+            if pending["order_revision"] != order_revision:
+                raise ValueError("ORDER_INTENT_CHANGED：待核对订单已变化，请刷新。")
+            task = MonitorTask({key: pending["config"][key] for key in
+                                ("order_watch_enabled", "order_watch_interval_seconds") if key in pending["config"]})
             with admission or nullcontext(0) as sequence:
                 self._task_sequence = sequence
                 self._task = task
@@ -1691,76 +1716,37 @@ class RailWatchBridge:
         self._start_monitor_heartbeat()
         intent = OrderIntent.from_dict(pending["intent"])
         try:
-            with self._driver_lock:
+            with self._driver_lock, self.order_journal.review_lease():
                 if task.cancel.is_set():
                     return
-                driver = self._ensure_driver()
-                if task.cancel.is_set():
+                driver = self.driver
+                if driver is None:
+                    self._handle_human_action({"message": "请先打开受控浏览器，登录并打开官网订单详情，再继续核对。"})
                     return
+                known_id = pending["result"].get("order_id", "")
                 with guard_browser(driver, task, lambda: self._transition(task), call_lock=self._driver_call_lock):
-                    driver.set_page_load_timeout(15)
-                    driver.set_script_timeout(3)
-                    page = OrderPage(driver, task.cancel.is_set, lambda seconds: self._task_wait(task, seconds),
-                                     lambda stage, detail=None: self.order_journal.mark(task.run_id, stage, intent.intent_id, detail), log=self.log,
-                                     trip_route=(task.config.get("from_station_cn", ""), task.config.get("to_station_cn", "")))
-                    known_id = pending["result"].get("order_id", "")
-                    config = pending["config"]
-                    auto_stop_ts = resolve_optional_beijing_timestamp(config.get("auto_stop_at"), "自动停止时间")
-
-                    def submission_allowed():
-                        now = time.time()
-                        if known_id or (auto_stop_ts is not None and now >= auto_stop_ts):
-                            return False
-                        dates = current_confirmed_dates(config, now)
-                        return dates is None or (intent.date in dates and all(c.date in dates for c in intent.choices))
-
-                    page.submission_allowed = submission_allowed
-                    page.verified_alternate_signature = pending["result"].get("review", {}).get("form_signature", "")
-                    result = page.result(intent, submitted=True, known_id=known_id)
-                    snap = page.snapshot()
-                    may_resume = result.status in ("unknown", "verification") and submission_allowed()
-                    if (may_resume and intent.kind == "alternate"
-                            and self.order_journal.submission_started(intent.intent_id)
-                            and not self.order_journal.alternate_confirmation_started(intent.intent_id)
-                            and page.alternate_confirmation(intent, snap) is not None):
-                        result = page.wait_result(intent, submitted=True, confirm_alternate=True)
-                    elif (may_resume and (snap.get("formReady") or intent.kind == "alternate" and (snap.get("alternateCart") or snap.get("quietCar")))
-                          and self.order_journal.claim_resume(task.run_id, intent.intent_id)):
-                        try:
-                            if intent.kind == "alternate" and config.get("alternate_mode") == "multiple" and not intent.choices:
-                                def bind_intent(updated):
-                                    nonlocal intent
-                                    self.order_journal.bind_alternatives(updated)
-                                    intent = updated
-
-                                page.bind_intent = bind_intent
-                                result = page.alternate(None, intent, plan_config=config)
-                            elif intent.kind == "alternate":
-                                if len(intent.combinations) > 1:
-                                    from railwatch_alternate_editor import AlternateEditor
-                                    page.alternate_editor = AlternateEditor(page, config)
-                                result = page.alternate(None, intent)
-                            else:
-                                result = page.regular(None, intent, seat_preference=config.get("seat_prefer", "无偏好"))
-                        except (TaskCancelled, Exception):
-                            result = self.order_journal.record(intent, OrderResult("unknown", "恢复操作中断，请核对官方订单"))
-                            self._handle_order(intent, result)
-                            raise
-                        finally:
-                            self.order_journal.release_resume(task.run_id, intent.intent_id)
-                    elif result.status in ("unknown", "verification"):
-                        result = page.reconcile(intent, known_id=known_id, navigate=True,
-                                                allow_empty=not self.order_journal.submission_started(intent.intent_id))
-                    result = self.order_journal.record(intent, result)
-                    self._handle_order(intent, result)
-                    if result.status in ("pending_payment", "active"):
-                        self._observe_order(task, driver, intent, result)
-                    elif result.status in ("unknown", "verification"):
-                        self._handle_human_action({"message": result.reason})
+                    # Only the current visible page. No navigation, focus change,
+                    # form editor, signing capability or transaction callbacks.
+                    read = OrderPage(driver, task.cancel.is_set).result
+                    observed = read(intent, submitted=True, known_id=known_id)
+                    result = self.order_journal.record(intent, observed, expected_revision=pending["order_revision"])
+                    if self._task is not task:
+                        return
+                    if not pending["unresolved"]:
+                        self.state = replace(self.state, history_scan=self.order_journal.history_scan)
+                        self.emit_state()
+                        if self.order_journal.history_detail(intent.intent_id)["summary"].get("history_risks"):
+                            self._handle_human_action({"message": "历史风险仍未解除，请保全数据并人工核实。"})
+                        return
+                    self._handle_order(intent, result, notify=result.status != pending["official_status"])
+                    if observed.status in ("unknown", "verification") or observed.status != result.status:
+                        self._handle_human_action({"message": observed.reason or "未获得新的匹配证据，请核对官网原订单。"})
+                    elif result.status in ("pending_payment", "active") and not task.cancel.is_set():
+                        self._observe_order_legacy(task, driver, intent, result)
         except TaskCancelled:
             pass
         except Exception:
-            self._handle_human_action({"message": "无法恢复浏览器订单，请在官方订单页面核对后继续处理。"})
+            self._handle_human_action({"message": "订单或会话已变化，请打开官网订单详情后刷新核对。"})
         finally:
             self._event_context.run_id = None
 
@@ -1787,7 +1773,12 @@ class RailWatchBridge:
         else:
             self.emit_state()
 
-    def _handle_order(self, intent, result):
+    def _handle_order(self, intent, result, *, notify=True):
+        if not self._owns_context():
+            return
+        pending = self.order_journal.pending()
+        if pending and pending["intent"]["intent_id"] != intent.intent_id:
+            return
         stage = "alternate_pending_payment" if result.status == "pending_payment" and intent.kind == "alternate" else result.status
         payload = {**result.payload(), "stage": stage, "label": STAGES[stage],
                    "intent": {"intent_id": intent.intent_id, "kind": intent.kind, "train_code": intent.train_code,
@@ -1795,7 +1786,10 @@ class RailWatchBridge:
                               "deadline": intent.deadline, "new_train_windows": [asdict(item) for item in intent.new_train_windows],
                               "choices": [asdict(choice) for choice in intent.combinations] if intent.kind == "alternate" else []},
                    "updated_at": time.time(), "recovery_required": result.status in ("unknown", "verification")}
-        self.state = replace(self.state, order=payload, status_message=STAGES[stage])
+        if pending:
+            payload.update(self._permissions(pending))
+        self.state = replace(self.state, order=payload, history_scan=self.order_journal.history_scan,
+                             status_message=STAGES[stage])
         if self.state.prefill:
             self._refresh_prefill_progress(self.state.prefill["run_id"])
         if result.status not in ("unknown", "verification"):
@@ -1804,7 +1798,7 @@ class RailWatchBridge:
             self._transition(self._task, stage, message=STAGES[stage])
         else:
             self.emit_state()
-        if result.status in ("pending_payment", "active", "fulfilled"):
+        if notify and result.status in ("pending_payment", "active", "fulfilled"):
             message = (f"{order_push_summary(intent)}。请立即完成预付款，支付后候补才生效；可在官方页面或手机 12306 App 的候补订单里支付。"
                        if stage == "alternate_pending_payment" else
                        f"{order_push_summary(intent)}。请在官方页面或手机 12306 App 的未完成订单里完成支付。"
@@ -1891,13 +1885,27 @@ class RailWatchBridge:
                     if is_session_lost(exc):
                         raise
                     if browser_tab_restore_failed(exc):
-                        self._handle_human_action({"message": "未能恢复原订单标签页，请在官方页面核对后继续处理。"})
+                        self._handle_human_action({"message": "未能恢复原订单标签页，请打开官网详情后继续核对。"})
                         break
                     result = None
-                if result is not None and previous.status == "active" and result.status == "pending_payment":
-                    result = OrderResult("unknown", "页面状态早于已确认的候补生效状态，稍后重新核对")
                 if result is not None:
                     self.order_journal.note_check(intent.intent_id, result.status)
+                    if (result.status != previous.status and result.status != "unknown"
+                            or result.evidence.get("queue")):
+                        observed = result
+                        result = self.order_journal.record(intent, observed)
+                        if self._task is not task:
+                            break
+                        if result.status != previous.status:
+                            self.order_journal.mark(task.run_id, result.status, intent.intent_id)
+                        self._handle_order(intent, result, notify=result.status != previous.status)
+                        if observed.status == "verification":
+                            self._handle_human_action({"message": observed.reason})
+                            break
+                        if result.status != observed.status:
+                            result = None
+                if self._task is not task:
+                    break
                 if result is None or result.status == "unknown":
                     if probe or result is None:
                         self._order_check_failures += 1
@@ -1909,18 +1917,18 @@ class RailWatchBridge:
                 if probe:
                     self._order_check_failures = 0
                     next_probe = time.monotonic() + interval
-                if result.status != previous.status:
-                    result = self.order_journal.record(intent, result)
-                    self.order_journal.mark(task.run_id, result.status, intent.intent_id)
-                    self._handle_order(intent, result)
-                elif result.order_id != previous.order_id or result.evidence.get("matched") is not True:
+                if result.order_id != previous.order_id or result.evidence.get("matched") is not True:
                     continue
-                else:
+                if result.status == previous.status:
                     refresh_review = probe and bool(result.review)
                     result = replace(result, review={**previous.review, **result.review})
                     if refresh_review:
                         result = self.order_journal.refresh_review(intent, result)
-                        self.state = replace(self.state, order={**self.state.order, "review": result.review, "updated_at": time.time()})
+                        current = self.order_journal.pending()
+                        if not current or self._task is not task:
+                            break
+                        self.state = replace(self.state, order={**self.state.order, **self._permissions(current),
+                                                               "review": result.review, "updated_at": time.time()})
                         self.emit_state()
                 previous = result
                 if result.status in ("unknown", "verification"):
@@ -1929,9 +1937,12 @@ class RailWatchBridge:
                 if result.status not in ("pending_payment", "active"):
                     break
         finally:
-            self._observing_intent_id = None
-            self._order_next_check_at = None
-            self.state = replace(self.state, order={**self.state.order, "observing": False, "next_check_at": None})
+            if self._task is task:
+                self._observing_intent_id = None
+                self._order_next_check_at = None
+                current = self.order_journal.pending()
+                permissions = self._permissions(current) if current else {}
+                self.state = replace(self.state, order={**self.state.order, **permissions, "observing": False, "next_check_at": None})
             try:
                 self.order_journal.flush_checks()
             except Exception:
@@ -1963,21 +1974,32 @@ class RailWatchBridge:
                     raise
                 self.order_journal.note_check(intent.intent_id, result.status)
                 if result.status == "unknown":
+                    if result.evidence.get("queue"):
+                        trusted = self.order_journal.record(intent, result)
+                        self._handle_order(intent, trusted, notify=False)
                     unknown_since = unknown_since or time.monotonic()
                     if time.monotonic() - unknown_since > 30:
-                        self._handle_human_action({"message": "请完成支付后打开官方订单详情，再点击继续处理核对生效状态。"})
+                        self._handle_human_action({"message": "请完成支付后打开官方订单详情，再点击“继续核对”查看生效状态。"})
                         break
                     continue
                 unknown_since = None
                 if result.status != previous.status:
-                    result = self.order_journal.record(intent, result)
-                    self.order_journal.mark(task.run_id, result.status, intent.intent_id)
-                    self._handle_order(intent, result)
+                    observed = result
+                    result = self.order_journal.record(intent, observed)
+                    if self._task is not task:
+                        break
+                    if result.status != previous.status:
+                        self.order_journal.mark(task.run_id, result.status, intent.intent_id)
+                    self._handle_order(intent, result, notify=result.status != previous.status)
+                    if observed.status == "verification":
+                        self._handle_human_action({"message": observed.reason})
+                        break
                 previous = result
                 if result.status not in ("pending_payment",):
                     break  # Official queue continues after the local observer stops.
         finally:
-            self._observing_intent_id = None
+            if self._task is task:
+                self._observing_intent_id = None
             try:
                 self.order_journal.flush_checks()
             except Exception:
@@ -2100,6 +2122,7 @@ class RailWatchBridge:
             raise RuntimeError("监控运行中，请先停止监控后再清除本地数据。")
         if self.order_journal.pending():
             raise RuntimeError("仍有未完成订单，请先核对官方订单状态，避免清除记录后重复提交。")
+        self.order_journal.require_clear()
         target = checked_data_path(self.data_dir)
         process = getattr(getattr(self.driver, "service", None), "process", None)
         owned_pid = getattr(process, "pid", 0)
@@ -2110,6 +2133,7 @@ class RailWatchBridge:
         release_orphan_browsers(target, owned_pid if isinstance(owned_pid, int) else 0)
         self.order_journal.flush_checks()
         self.order_journal.flush_telemetry()
+        self.order_journal.require_clear()
         with self._settings_lock:
             previous_notifications = dict(self.notification_service.settings)
             self.notification_service.close()
@@ -2616,6 +2640,8 @@ class RailWatchBridge:
                         order_journal=self.order_journal, on_order=self._handle_order, run_id=task.run_id,
                         train_schedules=self.train_schedules,
                     )
+                    monitor.execution_allowed = lambda kind: self._authorization_current(task, driver, kind)
+                    monitor.verify_account = lambda kind: self._execution_allowed(task, driver, kind)
                     if maintenance_sleep or auto_stop_ts is not None:
                         # Startup checks can finish after maintenance has already started.
                         recheck_login = (lambda: self._confirm_automation_login(task)) if automatic_actions else None
@@ -2652,6 +2678,8 @@ class RailWatchBridge:
                             now=time.time,
                         )
                         try:
+                            prefill_adapter.execution_allowed = lambda: self._authorization_current(task, driver, "regular")
+                            prefill_adapter.verify_account = lambda: self._execution_allowed(task, driver, "regular")
                             armed_prefill = prefill_adapter.prepare(
                                 config,
                                 task.target_timestamp,
@@ -2674,6 +2702,10 @@ class RailWatchBridge:
                         except TaskCancelled:
                             raise
                         except PrefillFallback as fb:
+                            if fb.stage in {"authorization", "account_conflict", "detail_dialog", "editor_readback",
+                                            "detail_readback", "passenger_select", "reuse_readback"}:
+                                self._handle_human_action({"message": "预填信息、授权或当前页面无法核实，请人工检查。"})
+                                return
                             self.log(f"官方预填未启用，回退常规查询：{fb.reason}", "WARN")
                             self._publish_prefill_notice(fb.reason)
                             detail = {"stage": fb.stage, "reason": fb.reason}
@@ -2761,7 +2793,9 @@ class RailWatchBridge:
                                 monitor._prefer_alternate = True
                                 monitor._fallback_date = armed_prefill.date
                                 self.log("预填席别均确认售罄，立即切回余票页执行自动候补。")
-                    if run_query_loop:
+                    if run_query_loop and not task.cancel.is_set():
+                        if config.get("auto_submit") or config.get("auto_alternate"):
+                            self.order_journal.require_clear()
                         monitor.run()
                     pending = self.order_journal.pending()
                     if pending and not task.cancel.is_set() and (
@@ -2786,31 +2820,56 @@ class RailWatchBridge:
                 self._finish_task(task)
             self._event_context.run_id = None
 
-    def _existing_trip_blocks(self, driver, config, task) -> bool:
-        """Stop a task that would buy a trip its passengers already hold in the official account.
+    def _authorization_current(self, task, driver, kind):
+        enabled = "auto_alternate" if kind == "alternate" else "auto_submit"
+        return bool(task.confirmed and task.config.get(enabled) and not task.cancel.is_set()
+                    and self._task is task and self.driver is driver and task.checked_account)
 
-        Once, before the first query and before any pre-fill preparation. An
-        unreadable order page only warns. Losing the original browser tab
-        stops the task so it cannot continue from an unintended page.
-        """
-        from railwatch_policies import ORDER_POLICIES
-        if not ORDER_POLICIES["trip_check_enabled"] or not (config.get("auto_submit") or config.get("auto_alternate")):
+    def _execution_allowed(self, task, driver, kind):
+        if not self._authorization_current(task, driver, kind):
             return False
-        if self.order_journal.pending():
-            return False  # The browser belongs to the unresolved order.
+        if account_identity(driver, page_check=True, cache=task.account_cache) != task.checked_account:
+            task.account_cache.clear()
+            task.checked_account = None
+            self._handle_human_action({"message": "登录账号已变化或无法核实，请重新核对行程并授权。"})
+            return False
+        return self._authorization_current(task, driver, kind)
+
+    def _existing_trip_blocks(self, driver, config, task) -> bool:
+        """Require two complete official lists and a stable account before automation."""
+        from railwatch_policies import ORDER_POLICIES
+        task.checked_account = None
+        task.account_cache.clear()
+        if not (config.get("auto_submit") or config.get("auto_alternate")):
+            return False
+
         def record(result, **detail):
             self.order_journal.mark(task.run_id, "trip_check", detail={"result": result, **detail})
+
+        def block():
+            self._handle_human_action({"message": "已购行程或登录账号未能完整核实，已停止自动交易。请在官网核实后重新授权启动。"})
+            return True
+
+        if not ORDER_POLICIES["trip_check_enabled"] or self.order_journal.pending():
+            record("skipped")
+            return block()
         target = task.target_timestamp
         lead = ORDER_POLICIES["trip_check_min_lead_seconds"]
         if target is not None and target - time.time() < lead:
-            self.log(f"距起售不足 {lead:g} 秒，跳过启动前已购行程检查；请自行确认未重复购票。", "WARN")
+            self.log(f"距起售不足 {lead:g} 秒，无法完成已购行程检查，已停止。", "WARN")
             record("skipped")
-            return False
+            return block()
         try:
             dates = self._valid_dates(task.config, max(time.time(), target or 0))
         except ValueError:
-            return False  # The date check that follows reports this to the user.
+            record("skipped")
+            return block()
         page = OrderPage(driver, task.cancel.is_set, lambda seconds: self._task_wait(task, seconds), log=self.log)
+        account = account_identity(driver)
+        if not account:
+            record("unreadable", reason="account_unknown")
+            return block()
+        page.expected_account = account
         # How long each part took and why a read failed: kept with the result so a
         # failed check can be diagnosed from the task record alone.
         timing = {}
@@ -2836,19 +2895,20 @@ class RailWatchBridge:
             return True
         trains = parse_codes(config.get("train_code", ""), upper=True)
         found = trip_conflicts(orders, config, dates, self.train_schedules.query_routes(trains)) if orders else []
-        if not found and (orders is None or timing.get("reason")):
+        complete = timing.pop("complete", False) is True
+        if not found and (not complete or orders is None or timing.get("reason") or account_identity(driver) != account):
             reason = {"unfinished_unreadable": "未完成订单列表尚未核实", "budget": "超出检查时限", "not_official_page": "当前不是官方订单页，可能需要重新登录",
                       "tab_control_missing": "未找到未出行订单标签", "tab_not_active": "未出行订单标签未能切换",
                       "loading": "订单列表仍在加载"}.get(timing.get("reason"), f"读取中断（{timing.get('reason', '原因未知')}）")
             steps = "，".join(f"{label} {timing[key] / 1000:.1f} 秒" for key, label in (
                 ("navigation_ms", "打开订单页"), ("tabs_ms", "等待标签"), ("untraveled_ms", "读取未出行订单")) if key in timing)
             subject = "未能完整读取官方订单" if orders is not None else "未能读取官方未出行订单"
-            self.log(f"{subject}（{reason}{'；' + steps if steps else ''}），已跳过已购行程检查，任务继续；"
-                     "请自行确认未重复购票。", "WARN")
+            self.log(f"{subject}（{reason}{'；' + steps if steps else ''}），已停止自动交易。", "WARN")
             record("unreadable", **timing)
-            return False
+            return block()
         if not found:
             self.log("已检查官方未出行与未完成订单，未发现任务乘车人的同行程车票。")
+            task.checked_account = account
             record("clear", orders=len(orders), **timing)
             return False
         trips = "；".join(describe_trip(trip) for trip in found)

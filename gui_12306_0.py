@@ -792,6 +792,8 @@ class TicketMonitor(BaseHandler):
             human_action_callback=self.human_action,
             find_alternate_button=self._find_alternate_button,
         )
+        self.execution_allowed = lambda kind: False
+        self.verify_account = None
         self.order_page = OrderPage(driver, self.should_stop, self._poll_wait, self._mark, log=self.log,
                                     poll_interval=0.05 if cfg.get("timer_enabled") else 0.1,
                                     trip_route=(cfg.get("from_station_cn", ""), cfg.get("to_station_cn", "")))
@@ -801,11 +803,13 @@ class TicketMonitor(BaseHandler):
     def _mark(self, stage, detail=None):
         if self.order_journal:
             marker = self.order_journal.record_telemetry if stage in ("query_click", "query_result") else self.order_journal.mark
-            marker(self.run_id, stage, getattr(self, "_intent_id", ""), detail)
+            sequence = marker(self.run_id, stage, getattr(self, "_intent_id", ""), detail)
             if stage == "alternate_form" and self.on_order:
                 pending = self.order_journal.pending()
                 if pending and pending["intent"]["intent_id"] == getattr(self, "_intent_id", ""):
                     self.on_order(OrderIntent.from_dict(pending["intent"]), OrderResult("submitting", review=detail or {}))
+
+            return sequence
 
     def _execute_order(self, hit):
         self._timing_step("pre_submit")
@@ -825,14 +829,29 @@ class TicketMonitor(BaseHandler):
                 raise ValueError("命中日期已失效，请重新核对行程")
 
         def submission_allowed():
-            if self._stop_at_deadline(time.time()):
+            if self._stop_at_deadline(time.time()) or not self.execution_allowed(intent.kind):
                 return False
             if not self.date_provider:
                 return True
             dates = self.date_provider()
             return intent.date in dates and all(choice.date in dates for choice in intent.choices)
 
+        if not submission_allowed():
+            self._signal_human_action(train, "本次交易授权已失效，请重新核对行程并授权。")
+            return True
+        # Bind the times from the selected query row, without a network read
+        # or another WebDriver round trip at sale time.
+        self.order_page.trip_times = ()
+        if intent.kind == "regular":
+            for selected in self._row_snapshot or ():
+                if selected.get("element") is row and selected.get("train") == train:
+                    times = (selected.get("departure_time"), selected.get("arrival_time"))
+                    if all(times):
+                        self.order_page.trip_times = times
+                    break
         self.order_page.submission_allowed = submission_allowed
+        if self.verify_account is not None:
+            self.order_page.verify_account = lambda: self.verify_account(intent.kind)
         self._intent_id = intent.intent_id
         saved_config = dict(self.cfg)
         if action == "alternate" and self.cfg.get("alternate_mode") == "multiple":
@@ -865,7 +884,8 @@ class TicketMonitor(BaseHandler):
                 self.on_order(intent, OrderResult("submitting"))
             self._finish_query_timing()
             if self.should_stop() or not submission_allowed():
-                result = OrderResult("not_submitted", "购票前已停止", no_order=True)
+                from railwatch_orders import precheck_failure
+                result = precheck_failure("购票前已停止")
             elif action == "alternate":
                 result = self.alternate_flow.try_alternate_order(row, train, seat, intent=intent)
             else:
@@ -908,6 +928,9 @@ class TicketMonitor(BaseHandler):
             action == "alternate" and result.status == "not_submitted" and result.no_order
             and result.evidence.get("candidate_unavailable") is True)
         if retry_candidate:
+            self.order_journal.require_clear()
+            if self.should_stop() or not submission_allowed():
+                return True
             self._cool_down_candidate(train, seat, action)
             self._prefer_alternate = action == "book" and self.auto_alternate
             self._fallback_date = intent.date if self._prefer_alternate else ""

@@ -10,7 +10,7 @@ from contextlib import nullcontext
 
 from gui_12306_0 import TicketMonitor
 from railwatch_bridge import RailWatchBridge
-from railwatch_orders import OrderIntent, OrderJournal, OrderResult
+from railwatch_orders import OrderIntent, OrderJournal, OrderResult, precheck_failure
 from railwatch_order_page import OrderPage, seat_label
 from railwatch_time import ServerTimeSync, resolve_sale_timestamp
 from railwatch_task import MonitorTask, TaskCancelled
@@ -302,6 +302,16 @@ class OrderEvidenceTests(unittest.TestCase):
         self.assertEqual(self.read(data, submitted=True).status, "unknown")
         self.assertFalse(self.read(data, submitted=True, allow_empty=True).no_order)
 
+    def test_prompt_heading_requires_one_exact_trip_and_valid_times(self):
+        heading = "2026-09-10（周四）G101次 北京站（08:00开）—上海站（12:50到）"
+        matches = OrderPage._trip_heading_matches
+        self.assertTrue(matches(heading, intent()))
+        self.assertTrue(matches(heading, intent(), ("08:00", "12:50")))
+        self.assertFalse(matches(heading, intent(), ("09:00", "12:50")))
+        for old, new in (("周四","星期五"), ("08:00","24:00"), ("08:00","08:60"), ("北京","北京南"),
+                         ("G101", "G101 G2"), ("（12:50到）", ""), ("上海", "上海 行程冲突")):
+            self.assertFalse(matches(heading.replace(old, new), intent()))
+
     def test_deadline_requires_date_and_exact_time(self):
         self.assertTrue(OrderPage.deadline_matches("2026年9月10日 18:00", "18:00", "2026-09-10"))
         self.assertFalse(OrderPage.deadline_matches("2026年9月9日 18:00", "18:00", "2026-09-10"))
@@ -326,18 +336,19 @@ class JournalTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             restarted.mark("resume", "alternate_confirm_attempt", selected.intent_id)
 
-    def test_only_a_confirmation_click_refused_before_dispatch_can_be_retried(self):
+    def test_refused_confirmation_is_settled_but_not_retried(self):
         selected = intent("alternate")
         self.journal.begin("first", selected, CONFIG)
         self.journal.mark("first", "alternate_submit", selected.intent_id)
         with self.assertRaises(RuntimeError):
             self.journal.mark("first", "alternate_confirm_rejected", selected.intent_id)
-        self.journal.mark("first", "alternate_confirm_attempt", selected.intent_id)
-        self.journal.mark("first", "alternate_confirm_rejected", selected.intent_id)
+        marker = self.journal.mark("first", "alternate_confirm_attempt", selected.intent_id)
+        self.journal.mark("first", "alternate_confirm_rejected", selected.intent_id, {"marker_sequence": str(marker)})
         self.assertFalse(self.journal.alternate_confirmation_started(selected.intent_id))
-        self.journal.mark("first", "alternate_confirm_attempt", selected.intent_id)
+        with self.assertRaises(RuntimeError):
+            self.journal.mark("first", "alternate_confirm_attempt", selected.intent_id)
         restarted = OrderJournal(self.path)
-        self.assertTrue(restarted.alternate_confirmation_started(selected.intent_id))
+        self.assertFalse(restarted.alternate_confirmation_started(selected.intent_id))
         with self.assertRaises(RuntimeError):
             restarted.mark("resume", "alternate_confirm_attempt", selected.intent_id)
 
@@ -376,7 +387,8 @@ class JournalTests(unittest.TestCase):
                 self.assertTrue(journal.claim_resume("resume", original.intent_id))
                 self.addCleanup(journal.release_resume, "resume", original.intent_id)
                 if stage == "alternate_confirm_attempt":
-                    journal.mark("resume", "alternate_submit", original.intent_id)
+                    with self.assertRaises(RuntimeError):
+                        journal.mark("resume", "alternate_submit", original.intent_id)
                 OrderJournal(journal.filename).record(original, OrderResult(
                     "pending_payment", order_id="E1", evidence={"matched": True}))
                 with self.assertRaises(RuntimeError):
@@ -393,6 +405,8 @@ class JournalTests(unittest.TestCase):
                 self.journal.record(original, OrderResult("pending_payment", order_id="E1", evidence={"matched": True}))
                 return False
             return True
+        page.submission_allowed = lambda: True
+        page._regular_prompt_matches = Mock(return_value=True)
         page.driver.execute_script.side_effect = receipt
         page._click_regular_confirmation(Mock(), original)
         self.assertEqual([call.args[-1] for call in page.driver.execute_script.call_args_list], ["observe", "read"])
@@ -401,12 +415,125 @@ class JournalTests(unittest.TestCase):
         bridge = RailWatchBridge(self.temp.name)
         self.addCleanup(bridge.notification_service.close)
         pending = bridge.order_journal.pending()
+        bridge.driver = Mock()
         bridge._task = task = MonitorTask(pending["config"])
         with patch.object(bridge, "_ensure_driver", return_value=Mock()), patch.object(bridge, "_start_monitor_heartbeat"), \
-                patch.object(bridge, "_handle_human_action"), patch.object(bridge, "_observe_order"), \
+                patch.object(bridge, "_handle_human_action"), patch.object(bridge, "_observe_order_legacy"), \
                 patch.object(bridge, "_notify_async"), patch("railwatch_bridge.OrderPage", return_value=page):
             bridge._resume_order_worker(task, pending)
         return bridge
+
+    def test_recovery_reads_only_even_on_standard_prompts_and_lost_sessions(self):
+        from selenium.common.exceptions import InvalidSessionIdException
+        item = intent()
+        self.journal.begin("first", item, CONFIG)
+        multiple = snapshot()
+        multiple["orders"].append({**multiple["orders"][0], "order_id": "E654321"})
+        for snap in (multiple, snapshot(verification=True), {"confirmation": True},
+                     {"dialogs": ["提示"], "formReady": True}, {"quietCar": True}, InvalidSessionIdException()):
+            with self.subTest(snap=type(snap).__name__):
+                page = OrderPage(Mock())
+                page.snapshot = (Mock(side_effect=snap) if isinstance(snap, Exception) else Mock(return_value=snap))
+                self.resume(page)
+                page.snapshot.assert_called_once()
+                self.assertEqual(page.driver.mock_calls, [])
+                self.assertFalse(self.journal.pending()["result"]["order_id"])
+                self.assertFalse(self.journal.submission_started(item.intent_id))
+
+    def test_no_execution_when_reconciling_unbound_order(self):
+        original = intent()
+        self.journal.begin("first", original, CONFIG)
+        page = Mock()
+        page.snapshot.return_value = {"formReady": True}
+        page.result.return_value = page.reconcile.return_value = OrderResult("unknown")
+        forbidden = [page.regular, page.alternate, page.confirm_quiet_car, page.wait_result,
+                     page.alternate_confirmation, page.set_deadline]
+        for method in forbidden:
+            method.side_effect = AssertionError("read only")
+        with patch.object(OrderJournal, "claim_resume", side_effect=AssertionError("read only")) as claim, \
+                patch.object(OrderJournal, "revise_alternate_deadline", side_effect=AssertionError("read only")) as revise:
+            self.resume(page)
+            for method in [claim, revise, *forbidden]:
+                method.assert_not_called()
+        self.assertIsNotNone(self.journal.pending())
+
+    def test_dismiss_requires_exact_lossless_revision_even_with_identical_timestamps(self):
+        item = intent()
+        key = item.intent_id
+        self.journal.begin("first", item, CONFIG)
+        with self.journal.connection() as db:
+            db.execute("UPDATE sqlite_sequence SET seq=? WHERE name='order_events'", (2**53 - 1,))
+        with patch("railwatch_orders.time.time", return_value=123):
+            self.journal.record(item, OrderResult("unknown"))
+            old = self.journal.pending()["order_revision"]
+            self.journal.record(item, OrderResult("unknown"))
+        detail = self.journal.history_detail(key)
+        self.assertEqual(detail["events"][-1]["sequence"], "9007199254740993")
+        self.assertTrue(detail["summary"]["can_dismiss"])
+        for version in (None, old):
+            with self.assertRaises(ValueError):
+                self.journal.dismiss(key, version)
+        current = detail["summary"]["order_revision"]
+        self.journal.dismiss(key, current)
+        with self.assertRaises(ValueError):
+            self.journal.dismiss(key, current)
+        self.assertIsNone(OrderJournal(self.path).pending())
+        self.assertEqual(self.journal.history_detail(key)["summary"]["status"], "dismissed")
+
+    def test_partial_legacy_history_cannot_turn_missing_attempts_or_queue_into_permission(self):
+        for case in ("queue", "dispatched", "missing_result"):
+            with self.subTest(case=case):
+                journal = OrderJournal(Path(self.temp.name) / (case + ".sqlite3"))
+                item = intent()
+                journal.begin("first", item, CONFIG)
+                with journal.connection() as db:
+                    db.execute("UPDATE orders SET result=json_set(result,'$.status','unknown')")
+                    if case != "missing_result":
+                        journal._insert_event(db, "first", item.intent_id, "order_result",
+                                              {"status": "unknown", "official": False})
+                    if case == "queue":
+                        db.execute("UPDATE orders SET result=json_set(result,'$.evidence.queue','queuing')")
+                    if case == "dispatched":
+                        journal._insert_event(db, "first", item.intent_id, "regular_confirm_dispatched")
+                restored = OrderJournal(journal.filename)
+                target = restored.pending()
+                self.assertFalse(target["can_dismiss"])
+                with self.assertRaises(ValueError):
+                    restored.dismiss(item.intent_id, target["order_revision"])
+                self.assertEqual(restored.pending(), target)
+                restored.record(item, OrderResult("unknown"))
+                self.assertFalse(restored.pending()["can_dismiss"])
+
+    def test_queue_and_inflight_attempt_block_even_current_confirmation(self):
+        for flag in ("queuing", "queueFailed", "regular_submit"):
+            journal = OrderJournal(Path(self.temp.name) / (flag + ".sqlite3"))
+            item = intent()
+            journal.begin("first", item, CONFIG)
+            if flag == "regular_submit":
+                journal.mark("first", flag, item.intent_id)
+            journal.record(item, OrderResult("unknown", evidence={"queue": flag}))
+            journal.record(item, OrderResult("unknown"))
+            target = OrderJournal(journal.filename).pending()
+            self.assertFalse(target["can_dismiss"])
+            with self.assertRaises(ValueError):
+                journal.dismiss(item.intent_id, target["order_revision"])
+
+    def test_protected_fact_survives_failed_read_and_dismiss(self):
+        for status, observation in (("active", "unknown"), ("pending_payment", "verification")):
+            with self.subTest(status=status):
+                journal = OrderJournal(Path(self.temp.name) / (status + ".sqlite3"))
+                item = intent("alternate")
+                journal.begin("run", item, CONFIG)
+                for stage in dict.fromkeys(["pending_payment", status]):
+                    journal.record(item, OrderResult(stage, order_id="TEST-A", evidence={"matched": True}))
+                journal.record(item, OrderResult(observation))
+                before = journal.history_detail(item.intent_id)
+                with self.assertRaises(ValueError):
+                    journal.dismiss(item.intent_id, before["summary"]["order_revision"])
+                self.assertEqual(journal.history_detail(item.intent_id), before)
+                self.assertEqual(journal.pending()["result"]["order_id"], "TEST-A")
+                self.assertEqual(before["summary"]["official_status"], status)
+                self.assertFalse(before["summary"]["can_dismiss"])
 
     def test_bound_order_on_ready_form_is_only_reconciled(self):
         original = intent()
@@ -417,7 +544,8 @@ class JournalTests(unittest.TestCase):
         page.result.return_value = page.reconcile.return_value = OrderResult("unknown")
         self.resume(page)
         page.regular.assert_not_called()
-        self.assertEqual(page.reconcile.call_args.kwargs["known_id"], "E1")
+        page.result.assert_called_once_with(original, submitted=True, known_id="E1")
+        page.reconcile.assert_not_called()
 
     def test_expired_resume_only_reconciles_submitted_waitlist(self):
         original = intent("alternate")
@@ -430,7 +558,8 @@ class JournalTests(unittest.TestCase):
             self.resume(page)
         page.wait_result.assert_not_called()
         page.alternate.assert_not_called()
-        page.reconcile.assert_called_once()
+        page.reconcile.assert_not_called()
+        page.result.assert_called_once()
 
     def test_cancelled_resume_releases_orphan_for_review(self):
         original = intent("alternate")
@@ -441,9 +570,10 @@ class JournalTests(unittest.TestCase):
         page.alternate.side_effect = TaskCancelled()
         self.resume(page)
         self.assertEqual(self.journal.pending()["result"]["status"], "unknown")
-        self.journal.dismiss(original.intent_id)
+        page.alternate.assert_not_called()
+        self.journal.dismiss(original.intent_id, self.journal.pending()["order_revision"])
 
-    def test_resume_binds_unfinished_choices_and_narrows_new_train_windows(self):
+    def test_resume_cannot_bind_unfinished_choices_or_change_windows(self):
         from railwatch_alternate_plan import AlternateChoice
         cfg = {**CONFIG, "alternate_mode": "multiple", "_alternate_dates": [CONFIG["date"], "2026-09-11"],
                "alternate_accept_new_trains": True, "alternate_new_train_windows": [
@@ -466,10 +596,10 @@ class JournalTests(unittest.TestCase):
                 patch("railwatch_bridge.time.time", return_value=1_788_912_000):  # 2026-09-09 Beijing
             editor.return_value.populate.return_value = selected
             self.resume(page)
-        editor.assert_called_once_with(page, cfg)
+        editor.assert_not_called()
         saved = self.journal.pending()
-        self.assertEqual(OrderIntent.from_dict(saved["intent"]), selected.for_choice_dates())
-        self.assertEqual(saved["result"]["reason"], "已绑定组合")
+        self.assertEqual(OrderIntent.from_dict(saved["intent"]), original)
+        self.assertFalse(saved["can_dismiss"])
         self.assertFalse(self.journal.submission_started(original.intent_id))
 
     def test_order_snapshot_excludes_runtime_maintenance_preference(self):
@@ -484,6 +614,11 @@ class JournalTests(unittest.TestCase):
         self.journal.record(original, OrderResult("sold_out"))
         self.assertIsNotNone(self.journal.pending())
         self.journal.record(original, OrderResult("sold_out", no_order=True))
+        self.assertIsNotNone(self.journal.pending())
+        self.journal.dismiss(original.intent_id, self.journal.pending()["order_revision"])
+        fresh = intent()
+        self.journal.begin("second", fresh, CONFIG)
+        self.journal.record(fresh, precheck_failure("余票不足", sold_out=True))
         self.assertIsNone(self.journal.pending())
 
     def test_journal_rejects_unproven_success_and_preserves_known_order_during_verification(self):
@@ -495,7 +630,7 @@ class JournalTests(unittest.TestCase):
         self.journal.record(original, OrderResult("pending_payment", order_id="E123456", evidence={"matched": True}))
         self.assertEqual(self.journal.record(original, OrderResult("verification")).order_id, "E123456")
         result = self.journal.record(original, OrderResult("not_submitted", no_order=True))
-        self.assertEqual((result.status, result.order_id), ("unknown", "E123456"))
+        self.assertEqual((result.status, result.order_id), ("pending_payment", "E123456"))
 
     def test_submit_marker_cannot_be_replayed_or_stolen_from_resume_owner(self):
         original = intent()
@@ -503,7 +638,6 @@ class JournalTests(unittest.TestCase):
         self.journal.claim_resume("resume", original.intent_id)
         self.addCleanup(self.journal.release_resume, "resume", original.intent_id)
         with self.assertRaises(RuntimeError): self.journal.mark("first", "regular_submit", original.intent_id)
-        self.journal.mark("resume", "regular_submit", original.intent_id)
         with self.assertRaises(RuntimeError): self.journal.mark("resume", "regular_submit", original.intent_id)
 
     def test_atomic_claim_across_connections_and_resume(self):
@@ -513,8 +647,9 @@ class JournalTests(unittest.TestCase):
         self.assertTrue(self.journal.claim_resume("resume", original.intent_id))
         self.assertFalse(other.claim_resume("other", original.intent_id))
         self.journal.release_resume("resume", original.intent_id)
-        self.journal.mark("first", "regular_submit", original.intent_id)
-        self.assertFalse(other.claim_resume("other", original.intent_id))
+        with self.assertRaises(RuntimeError): self.journal.mark("first", "regular_submit", original.intent_id)
+        self.assertTrue(other.claim_resume("other", original.intent_id))
+        other.release_resume("other", original.intent_id)
 
     def test_only_one_concurrent_submission(self):
         barrier = threading.Barrier(2)
@@ -642,10 +777,11 @@ class JournalTests(unittest.TestCase):
         self.journal.begin("first", original, CONFIG)
         self.journal.mark("first", "regular_submit", original.intent_id)
         bridge = RailWatchBridge(self.temp.name)
+        bridge.driver = Mock()
         bridge._task = task = MonitorTask(CONFIG)
         page = Mock()
         page.result.return_value = OrderResult("pending_payment", order_id="E123456", evidence={"matched": True})
-        with patch.object(bridge, "_ensure_driver", return_value=Mock()), patch.object(bridge, "_start_monitor_heartbeat"), patch.object(bridge, "_observe_order"), patch.object(bridge, "_notify_async"), patch("railwatch_bridge.guard_browser", return_value=nullcontext()), patch("railwatch_bridge.OrderPage", return_value=page):
+        with patch.object(bridge, "_ensure_driver", return_value=Mock()), patch.object(bridge, "_start_monitor_heartbeat"), patch.object(bridge, "_observe_order_legacy"), patch.object(bridge, "_notify_async"), patch("railwatch_bridge.guard_browser", return_value=nullcontext()), patch("railwatch_bridge.OrderPage", return_value=page):
             bridge._resume_order_worker(task, self.journal.pending())
         page.regular.assert_not_called()
         page.alternate.assert_not_called()
@@ -661,6 +797,7 @@ class DecisionTests(unittest.TestCase):
         self.monitor = TicketMonitor(Mock(), CONFIG, log_callback=lambda _: None,
                                      order_journal=self.journal, run_id="test", on_order=lambda *args: self.events.append(args),
                                      human_action_callback=self.humans.append)
+        self.monitor.execution_allowed = lambda kind: True
         self.hit = ("G101", "二等座", "有", Mock(), Mock(), "book")
 
     def test_waitlist_lookup_exception_leaves_dismissible_result(self):
@@ -668,7 +805,7 @@ class DecisionTests(unittest.TestCase):
         self.assertTrue(self.monitor._execute_order((*self.hit[:-1], "alternate")))
         pending = self.journal.pending()
         self.assertEqual(pending["result"]["status"], "unknown")
-        self.journal.dismiss(pending["intent"]["intent_id"])
+        self.journal.dismiss(pending["intent"]["intent_id"], pending["order_revision"])
         self.assertIsNone(self.journal.pending())
 
     def test_cancelled_waitlist_click_records_unknown_before_propagating(self):
@@ -696,6 +833,7 @@ class DecisionTests(unittest.TestCase):
                 journal = OrderJournal(Path(self.temp.name) / f"{stage}.sqlite3")
                 monitor = TicketMonitor(Mock(), CONFIG, order_journal=journal, run_id=stage,
                                         log_callback=Mock(), notify_callback=Mock(), human_action_callback=Mock())
+                monitor.execution_allowed = lambda kind: True
                 monitor._auto_stop_ts = 100
                 monitor.row_parser.selected_route = Mock(return_value=None)
                 def expire(marker):
@@ -707,6 +845,7 @@ class DecisionTests(unittest.TestCase):
                 monitor.on_order = lambda _, result: expire(result.status)
                 page = monitor.order_page
                 page.mark = advance
+                page._regular_prompt_matches = Mock(return_value=True)
                 page.snapshot = lambda: {"formReady": True}
                 page.wait_people = page.prepare_people = page.select_regular_seats = page.verify_form = lambda _: True
                 page._post_submit = Mock(return_value=OrderResult("unknown"))
@@ -738,7 +877,7 @@ class DecisionTests(unittest.TestCase):
         self.assertIsNotNone(self.journal.pending())
 
     def test_regular_rejection_routes_to_houbu_without_sleep(self):
-        self.monitor.submit_flow.try_auto_submit = Mock(return_value=OrderResult("sold_out", no_order=True))
+        self.monitor.submit_flow.try_auto_submit = Mock(return_value=precheck_failure("余票不足", sold_out=True))
         self.monitor._sleep = Mock()
         self.assertFalse(self.monitor._execute_order(self.hit))
         self.assertTrue(self.monitor._prefer_alternate)
@@ -854,6 +993,7 @@ class OrderResultWaitingTests(unittest.TestCase):
         self.elapsed = 0.0
         self.logs = []
         self.page = OrderPage(Mock(), wait=self.advance, log=self.logs.append)
+        self.page.submission_allowed = lambda: True
         clock = patch("railwatch_order_page.time.monotonic", lambda: self.elapsed)
         clock.start()
         self.addCleanup(clock.stop)
@@ -1123,6 +1263,7 @@ class PassengerListWaitTests(unittest.TestCase):
         self.driver = Mock()
         self.driver.execute_script.side_effect = lambda *args: self.lists()
         self.page = OrderPage(self.driver, wait=self.advance, poll_interval=.05)
+        self.page.submission_allowed = lambda: True
         self.page.snapshot = lambda: {"formReady": True}
 
     def advance(self, seconds):
@@ -1235,6 +1376,9 @@ class RegularConfirmationTests(unittest.TestCase):
     def _page(self):
         from railwatch_order_page import OrderPage
         page = OrderPage(Mock())
+        page.submission_allowed = lambda: True
+        page._regular_prompt_matches = Mock(return_value=True)
+        page.driver.execute_script.return_value = True
         page.snapshot = lambda: {"formReady": True}
         page.result = lambda *a, **k: OrderResult("unknown")
         page.wait_people = lambda names: True
@@ -1283,10 +1427,9 @@ class RegularConfirmationTests(unittest.TestCase):
         page.mark = Mock(side_effect=OSError("disk full"))
         self.assertEqual(page.regular(Mock(), intent()).status, "verification")
 
-    def test_confirmation_clicks_directly_even_when_modal_readback_differs(self):
-        # 弹窗打开时回读会把乘客在背景页和弹窗表格各读一遍，核对必然失败；
-        # 自动化模式下必须跳过二次核对直接确认。
+    def test_confirmation_drift_never_clicks(self):
         page = self._page()
+        page._regular_prompt_matches.return_value = False
         state = {"dialog": False}
         page.verify_form = lambda target: not state["dialog"]
         page.wait_result = lambda target, submitted=True, timeout=10: OrderResult(
@@ -1301,8 +1444,8 @@ class RegularConfirmationTests(unittest.TestCase):
             return submit
         page.button = button
         result = page.regular(Mock(), intent())
-        confirm.click.assert_called_once()
-        self.assertEqual((result.status, result.order_id), ("pending_payment", "E123456"))
+        confirm.click.assert_not_called()
+        self.assertEqual(result.status, "verification")
 
     def test_delayed_dialog_after_ten_seconds_is_still_confirmed_automatically(self):
         page = self._page()
@@ -1319,7 +1462,7 @@ class RegularConfirmationTests(unittest.TestCase):
         confirm.click.assert_called_once()
         self.assertGreaterEqual(elapsed[0], 12)
 
-    def test_rejected_confirmation_click_reacquires_button_and_submits(self):
+    def test_rejected_confirmation_click_never_reacquires_or_resubmits(self):
         from selenium.common.exceptions import ElementClickInterceptedException, StaleElementReferenceException
         for error in (ElementClickInterceptedException, StaleElementReferenceException):
             with self.subTest(error=error.__name__):
@@ -1334,14 +1477,15 @@ class RegularConfirmationTests(unittest.TestCase):
                 self.assertEqual(result.status, "pending_payment")
                 submit.click.assert_called_once()
                 blocked.click.assert_called_once()
-                refreshed.click.assert_called_once()
+                refreshed.click.assert_not_called()
 
-    def test_verification_during_confirmation_retry_stops_clicking(self):
+    def test_verification_after_ambiguous_confirmation_stops_clicking(self):
         from selenium.common.exceptions import ElementClickInterceptedException
         page = self._page()
         submit, confirm = Mock(), Mock()
         def blocked():
             page.result = lambda *a, **k: OrderResult("verification", "请完成人脸核验")
+            page.wait_result = page.result
             raise ElementClickInterceptedException("verification overlay")
         confirm.click.side_effect = blocked
         page.button = lambda selectors: submit if selectors == ("#submitOrder_id",) else confirm
@@ -1398,7 +1542,7 @@ class RegularConfirmationTests(unittest.TestCase):
         result = page.regular(Mock(), intent())
         self.assertEqual(result.status, "verification")
         self.assertIn("确认", result.reason)
-        self.assertIn("继续处理", result.reason)
+        self.assertIn("继续核对", result.reason)
         page.reconcile.assert_not_called()
 
     def test_missing_dialog_keeps_page_and_never_reconciles(self):

@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from order_browser_smoke import OrderBrowserTests
+from order_browser_smoke import OrderBrowserTests, assert_passive_recovery
 from railwatch_order_page import OrderPage
 from railwatch_alternate_options import NewTrainWindow
 from test_multi_alternate import PRIMARY, CONFIG
@@ -180,6 +180,21 @@ class AlternateOptionsBrowserTests(unittest.TestCase):
         self.assertEqual(result.status, "pending_payment", result.reason)
         self.assertEqual(self.js("return fixture.quietClicks"), 1)
         self.assertFalse(self.js("return document.getElementById('remember').checked"))
+
+    def test_quiet_prompt_wrong_seat_and_recovery_never_accept(self):
+        self.install_quiet_advisory()
+        self.js("document.getElementById('candidate').click()")
+        self.assertTrue(self.page.snapshot()["quietCar"])
+        self.assertFalse(self.page.confirm_quiet_car(replace(PRIMARY, seat="一等座")))
+        assert_passive_recovery(self, PRIMARY)
+        self.assertEqual(self.js("return [fixture.quietClicks||0,fixture.submitClicks]"), [0, 0])
+
+    def test_quiet_prompt_with_remember_checked_never_changes_the_choice(self):
+        self.install_quiet_advisory()
+        self.js("document.getElementById('remember').checked=true")
+        self.assertEqual(self.submit(PRIMARY).status, "verification")
+        self.assertEqual(self.js("return [fixture.quietClicks||0,fixture.submitClicks]"), [0, 0])
+        self.assertTrue(self.js("return document.getElementById('remember').checked"))
 
     def test_changed_quiet_car_terms_or_controls_require_review_without_submitting(self):
         cases = ["document.querySelector('#content_defaultwarningAlert_id p').textContent+='其他条件。'",

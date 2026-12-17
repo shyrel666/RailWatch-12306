@@ -250,9 +250,22 @@ function record(){
  }
  for(const name of data.passengers){const p=make('div',undefined,'passenger-name'),n=make('strong',name);n.title=name;p.append(n);item.append(p);}el('records').replaceChildren(item);
 }
-el('submitOrder_id').onclick=()=>{fixture.regularClicks++;el('dialog').replaceChildren();const a=make('a','本地确认','btn92s');a.id='qr_submit_id';a.href='javascript:;';
- const preferences=data.passengers.map((_,i)=>{const p=make('select');p.id='seat_preference_'+i;for(const v of ['B','A','C','F'])p.append(make('option',v));el('dialog').append(p);return p;});
- el('dialog').append(a);show('dialog');a.onclick=()=>{fixture.confirmClicks++;fixture.seatPreferences=preferences.map(p=>p.value);record();};};
+el('submitOrder_id').onclick=()=>{fixture.regularClicks++;el('dialog').replaceChildren();const a=make('a','确认','btn92s');
+ const trip=data.date+' '+data.train_code+'次 '+data.from_station+'站—'+data.to_station+'站';
+ const root=make('div',undefined,'up-box'),title=make('div','请核对以下信息','up-box-hd');
+ root.id='checkticketinfo_id';title.append(make('a','','close'));
+ const table=make('table'),header=table.insertRow();
+ for(const text of ['序号','席别','票种','姓名','证件类型','证件号码'])header.append(make('th',text));
+ data.passengers.forEach((name,i)=>{
+   const row=table.insertRow();
+   for(const text of [String(i+1),data.seat,'成人票',name,'居民身份证','1101***********123'])row.insertCell().textContent=text;
+ });
+ const back=make('a','返回修改'),seats=make('div');
+ seats.id='seat_select';back.id='back_edit_id';a.id='qr_submit_id';a.href='javascript:;';
+ const preferences=data.passengers.map((_,i)=>{const p=make('select');p.id='seat_preference_'+i;for(const v of ['B','A','C','F'])p.append(make('option',v));seats.append(p);return p;});
+ root.append(title,make('div',trip,'confirm-trip'),table,seats,make('p','*系统将随机为您申请席位，暂不支持自选席位。'),back,a);
+ el('dialog').classList.remove('modal');el('dialog').append(root);show('dialog');
+ a.onclick=()=>{fixture.confirmClicks++;fixture.seatPreferences=preferences.map(p=>p.value);record();};};
 el('toPayBtn').onclick=e=>{e.preventDefault();fixture.alternateClicks++;fixture.deadline=el('dafaultTime').textContent;record();};
 </script>'''
 

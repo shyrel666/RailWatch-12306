@@ -50,8 +50,9 @@ class PrefillProgressTests(unittest.TestCase):
 
     def test_rejected_entry_and_fallback_keep_zero_confirmations(self):
         self.journal.begin('original', self.intent, {})
-        self.journal.mark('original', 'prefill_submit', self.intent.intent_id)
-        self.journal.mark('original', 'prefill_official_rejected', self.intent.intent_id)
+        marker = self.journal.mark('original', 'prefill_submit', self.intent.intent_id)
+        self.journal.mark('original', 'prefill_official_rejected', self.intent.intent_id,
+                          {'kind': 'sold_out', 'marker_sequence': str(marker)})
         self.journal.record(self.intent, OrderResult('sold_out', no_order=True))
         self.journal.mark('original', 'prefill_fallback', detail={'stage': 'sold_out_all'})
         p = read_prefill_progress(self.journal, 'original')

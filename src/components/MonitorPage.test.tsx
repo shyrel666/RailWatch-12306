@@ -421,13 +421,27 @@ describe("MonitorPage", () => {
   test("pending order blocks new submission and continues only the saved intent", async () => {
     const runCommand = vi.fn(async () => undefined) as CommandRunner;
     railwatchStore.setState({ config: { ...defaultConfig, date: todayIso() }, status: {
-      ...defaultStatus, order: { status: "pending_payment", stage: "alternate_pending_payment", label: "候补待支付", order_id: "E123456" },
+      ...defaultStatus, order: { status: "pending_payment", stage: "alternate_pending_payment", label: "候补待支付", order_id: "E123456", intent: { intent_id: "saved", kind: "alternate", train_code: "G1", seat: "二等座", date: todayIso() }, order_revision: "rev" },
     } });
     render(<MonitorPage busy={null} runCommand={runCommand} />);
     expect(screen.getByText("候补待支付")).toBeTruthy();
     expect((screen.getByRole("button", { name: /启动监控/ }) as HTMLButtonElement).disabled).toBe(true);
-    await userEvent.setup().click(screen.getByRole("button", { name: "继续处理／核对订单" }));
-    expect(runCommand).toHaveBeenCalledWith("continueOrder");
+    await userEvent.setup().click(screen.getByRole("button", { name: "继续核对" }));
+    expect(runCommand).toHaveBeenCalledWith("continueOrder", { intent_id: "saved", order_revision: "rev" });
+  });
+
+  test("missing identity, missing permission and stopping never expose unsafe actions", () => {
+    const intent = { intent_id: "saved", kind: "alternate", train_code: "G1", seat: "二等座", date: todayIso() };
+    const order = { status: "unknown", order_revision: "rev", recovery_required: true };
+    railwatchStore.setState({ status: { ...defaultStatus, order } });
+    render(<MonitorPage busy={null} runCommand={vi.fn() as CommandRunner} />);
+    expect(screen.queryByRole("button", { name: "继续核对" })).toBeNull();
+    act(() => railwatchStore.setState({ status: { ...defaultStatus, order: { ...order, intent } } }));
+    expect(screen.queryByText("结束本次核对")).toBeNull();
+    act(() => railwatchStore.setState({ status: { ...defaultStatus, task: { status: "stopping" },
+      order: { ...order, intent, can_dismiss: true } } }));
+    expect(screen.queryByRole("button", { name: "继续核对" })).toBeNull();
+    expect(screen.queryByText("结束本次核对")).toBeNull();
   });
 
   test("legacy time without a full sale date cannot silently start tomorrow", () => {

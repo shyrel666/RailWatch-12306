@@ -24,6 +24,8 @@ class TransactionEvidenceTests(unittest.TestCase):
                 driver.execute_script.side_effect = [True, receipt]
                 marks = []
                 page = OrderPage(driver, mark=lambda stage, detail=None: marks.append(stage))
+                page.submission_allowed = lambda: True
+                page._regular_prompt_matches = Mock(return_value=True)
                 page.poll = Mock()
                 button = Mock()
                 outcome = page._click_regular_confirmation(button, intent())

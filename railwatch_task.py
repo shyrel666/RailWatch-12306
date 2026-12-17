@@ -225,6 +225,9 @@ class MonitorTask:
     status: str = "preparing"
     sequence: int = 0
     finish_recorded: bool = False
+    confirmed: bool = False
+    checked_account: str | None = field(default=None, repr=False)
+    account_cache: dict = field(default_factory=dict, repr=False)
     next_query_at: float = None
     cancel: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)

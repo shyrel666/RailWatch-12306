@@ -67,7 +67,7 @@ class LifecycleGateTests(unittest.TestCase):
         self.bridge._ensure_driver = Mock(side_effect=AssertionError("unexpected browser"))
         try:
             with self.bridge._driver_lock:
-                self.bridge.continue_order(intent.intent_id)
+                self.bridge.continue_order(intent.intent_id, order_revision=self.bridge.order_journal.pending()["order_revision"])
                 task = self.bridge._task
                 self.assertTrue(waiting.wait(3))
                 self.assertEqual(self.bridge.stop_monitor()["task"]["status"], "stopping")

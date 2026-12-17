@@ -220,7 +220,7 @@ class RailWatchRuntime:
             self._check_start(command, seq)
             yield seq
 
-    def _prepare_shutdown(self, purpose):
+    def _prepare_shutdown(self, purpose, update_mode=None):
         with self._guard:
             prep = self._preparation
             if prep is None or prep.cancelled:
@@ -239,7 +239,11 @@ class RailWatchRuntime:
                 self._guard.wait(remaining)
             if prep.failed or prep.cancelled or time.monotonic() >= prep.deadline:
                 return {"ready": False, "reason": "保存失败、准备已取消或超时。"}
-        result = self.bridge.prepare_shutdown(purpose, deadline=prep.deadline)
+        kwargs = {"deadline": prep.deadline}
+        if purpose == "install" and (sys.platform, update_mode) in (
+                ("win32", "nsis-updated"), ("darwin", "squirrel-mac")):
+            kwargs["preserve_data"] = True
+        result = self.bridge.prepare_shutdown(purpose, **kwargs)
         if result["ready"]:
             with self._guard:
                 if not prep.cancelled and time.monotonic() < prep.deadline:
@@ -277,6 +281,13 @@ class RailWatchRuntime:
         return self.bridge.get_runtime_info(**kwargs) if kwargs else self.bridge.get_runtime_info()
 
     def _dispatch(self, command: str, payload: dict, seq=None):
+        if command in ("continueOrder", "dismissOrder"):
+            allowed = {"intent_id", "order_revision"}
+            if command == "dismissOrder":
+                allowed.add("confirmed")
+            if set(payload) - allowed or any(not isinstance(payload.get(key), str) or not payload[key].strip()
+                                             for key in ("intent_id", "order_revision")):
+                raise ValueError("仅允许指定待核对意图和版本，请刷新。")
         admission = self._publish(command, seq) if seq is not None and command in START_COMMANDS else None
         handlers = {
             "getRuntimeInfo": lambda: self._dispatch_get_runtime_info(payload),
@@ -314,19 +325,19 @@ class RailWatchRuntime:
             "analyzeQuery": lambda: self.bridge.analyze_query(payload.get("config") or payload, request_id=payload.get("request_id")),
             "startMonitor": lambda: self.bridge.start_monitor(
                 payload.get("config") or payload,
-                confirmed=bool(payload.get("confirmed", False)),
+                confirmed=payload.get("confirmed") is True,
                 expected_dates=payload.get("expected_dates"),
                 admission=admission,
             ),
-            "continueOrder": lambda: self.bridge.continue_order(payload.get("intent_id"), payload.get("alternate_deadline"), admission=admission),
+            "continueOrder": lambda: self.bridge.continue_order(payload["intent_id"], order_revision=payload["order_revision"], admission=admission),
             "focusBrowser": lambda: self.bridge.focus_browser(),
             "orderHistory": lambda: self.bridge.order_history(payload.get("limit", 20), payload.get("cursor"), payload.get("status")),
             "orderDetail": lambda: self.bridge.order_detail(payload.get("intent_id")),
-            "dismissOrder": lambda: self.bridge.dismiss_order(str(payload.get("intent_id", "")), confirmed=payload.get("confirmed") is True),
+            "dismissOrder": lambda: self.bridge.dismiss_order(payload["intent_id"], order_revision=payload["order_revision"], confirmed=payload.get("confirmed") is True),
             "systemResumed": lambda: self.bridge.system_resumed(),
             "stopMonitor": lambda: self.bridge.stop_monitor(through=seq),
             "taskActivity": lambda: self.bridge.task_activity(),
-            "prepareShutdown": lambda: self._prepare_shutdown(payload.get("purpose")),
+            "prepareShutdown": lambda: self._prepare_shutdown(payload.get("purpose"), payload.get("updateMode")),
             "cancelShutdown": lambda: self._cancel_shutdown(payload.get("prepareRequestId")),
             "closeBrowser": lambda: self.bridge.close_browser(confirmed=bool(payload.get("confirmed", False))),
             "clearLocalData": lambda: self.bridge.clear_local_data(confirmed=bool(payload.get("confirmed", False))),

@@ -15,9 +15,9 @@ from enum import Enum
 from urllib.parse import urlparse
 from selenium.common.exceptions import ElementClickInterceptedException, StaleElementReferenceException
 from selenium.webdriver.common.by import By
-from railwatch_orders import OrderResult
+from railwatch_orders import OrderResult, precheck_failure
 from railwatch_policies import ORDER_POLICIES, TRAIN_CODE_BODY, TRAIN_CODE_PREFIX
-from railwatch_selectors import CONFIRM_DIALOG_HELPER_JS, TRANSIENT_ERROR_PATTERN
+from railwatch_selectors import CONFIRM_DIALOG_HELPER_JS, REGULAR_PROMPT_JS, TRANSIENT_ERROR_PATTERN
 from railwatch_task import (TaskCancelled, browser_tab_lifecycle, browser_tab_restore_failed,
                             driver_call_section, is_session_lost, restore_browser_tab)
 from railwatch_alternate_options import FORM_OPTIONS_JS, canonical_deadline, deadline_minutes, form_review, new_train_summary_matches
@@ -405,15 +405,6 @@ if (action === 'observe') {
 const receipt = document.__railwatchConfirmReceipt;
 if (!receipt || receipt.token !== token) return null;
 if (action === 'read') return receipt.delivered;
-const button = receipt.button;
-if (!button?.isConnected) return null;
-const canDispatch = receipt.kind === 'qr'
-  ? (rwQrConfirm()?.button === button && rwActionReady(button) && button.classList.contains('btn92s') && !button.classList.contains('btn92'))
-  : (rwPrefillConfirmModal()?.button === button && rwPrefillSubmitReady(button));
-if (action === 'dispatch' && !receipt.delivered && canDispatch) {
-  HTMLElement.prototype.click.call(button);
-  return receipt.delivered;
-}
 return null;
 """
 
@@ -575,9 +566,6 @@ def _payment_review(record, observed_at):
 class OrderPage:
     RESULT_UNKNOWN_TIMEOUT = 60.0
     RESULT_POLL_INTERVAL = 0.5
-    # A listed dialog may still be fading in or covered; wait this long for the
-    # official waitlist confirmation to become clickable before reporting it.
-    ALTERNATE_CONFIRMATION_GRACE = 3.0
 
     def __init__(self, driver, stop=lambda: False, wait=None, mark=None, *, allow_fixture=False, log=None,
                  poll_interval=0.1, trip_route=None):
@@ -594,11 +582,24 @@ class OrderPage:
         self.bind_intent = None
         self.alternate_editor = None
         self.verified_alternate_signature = ""
-        self.submission_allowed = lambda: True
+        self.submission_allowed = lambda: self.allow_fixture and urlparse(str(self.driver.current_url)).scheme == "file"
+        self.verify_account = None
+        self.prefill_marker = None
+        self.trip_times = ()
+        self._attempted = set()
 
     def action_stopped(self):
         # A purchase deadline must leave read-only reconciliation available.
         return self.stop() or not self.submission_allowed()
+
+    def dispatch_stopped(self):
+        # The only account read for a dispatch is BEFORE its durable marker.
+        # Check local cancellation and deadline again after a slow read.
+        if self.action_stopped():
+            return True
+        if self.verify_account is None:
+            return False
+        return not self.verify_account() or self.action_stopped()
 
     def _save_timing(self, intent, timing):
         timing.step()
@@ -644,6 +645,8 @@ class OrderPage:
     def _result_from_snapshot(self, snap, intent, *, submitted=False, known_id="", allow_empty=False):
         if not snap:
             return OrderResult("unknown", "无法读取订单页面")
+        if (needs_person(snap) or snap.get("dialogs")) and snap.get("orders"):
+            return OrderResult("verification", "请在官方页面完成登录、核验或处理限制")
         # Only an identified, matching order can establish payment or fulfillment.
         matching = [r for r in snap.get("orders", []) if r.get("order_id")
                     and record_matches(r, intent, known_id=known_id) and (not known_id or r["order_id"] == known_id)]
@@ -671,22 +674,23 @@ class OrderPage:
                 return OrderResult(stage, order_id=record["order_id"], review=review, evidence={
                     "matched": True, "url": snap.get("url", "").split("?")[0],
                     "observed_at": observed_at, "state": state[:100],
+                    "fulfillment_verified": bool(known_id and re.search("兑现成功|已兑现", state)),
                     **({"fulfilled_choices": record.get("choices", [])} if stage == "fulfilled" and intent.kind == "alternate" else {})})
         if len(matching) == 1 and matching[0].get("state_conflict"):
             return OrderResult("unknown", "已匹配到订单，但订单内车票状态不一致（如部分退票或改签），请在官方订单详情人工核对",
                                order_id=known_id)
         dialogs = " ".join(snap.get("dialogs", []))
         if snap.get("quietCar"):
-            return OrderResult("verification", "官网提示可能候补到静音车厢，请在官网确认是否接受；处理后继续原候补")
+            return OrderResult("verification", "官网提示可能候补到静音车厢，请在官网确认是否接受；处理后继续核对")
         if transient_order_error(snap):
             return OrderResult("verification", "官网暂时繁忙或网络超时，请核对原订单结果",
                                evidence={"transient_order_error": True})
         if needs_person(snap):
             return OrderResult("verification", "请在官方页面完成登录、核验或处理限制")
         if snap.get("queueFailed"):
-            return OrderResult("verification", "官方显示排队失败，请核对原订单结果，请勿重复提交", order_id=known_id)
+            return OrderResult("verification", "官方显示排队失败，请核对原订单结果，请勿重复提交", order_id=known_id, evidence={"queue": "queueFailed"})
         if snap.get("processing"):
-            return OrderResult("unknown", "官方仍在处理订单，请勿重复提交")
+            return OrderResult("unknown", "官方仍在处理订单，请勿重复提交", evidence={"queue": "queuing"})
         if trip_conflict_rejection(snap):
             # Name the cause without the passenger. Ownership stays until a person
             # has checked the official orders; nothing is retried automatically.
@@ -695,8 +699,10 @@ class OrderPage:
                                evidence={"trip_conflict": True})
         # An explicit rejection before final submission cannot have created an order.
         if re.search(r"余票不足|车票已售罄|没有足够的余票|席位已售完|票已售完|已售完|已售罄|无余票", dialogs):
-            return OrderResult("sold_out" if not submitted else "unknown", "官方提示余票不足",
-                               no_order=not submitted)
+            if not submitted and len(snap.get("dialogs", [])) == 1 and re.fullmatch(
+                    "余票不足|车票已售罄|没有足够的余票|席位已售完|票已售完|已售完|已售罄|无余票", dialogs):
+                return precheck_failure("官方提示余票不足", sold_out=True)
+            return OrderResult("unknown" if submitted else "verification", "官方提示余票不足")
         if dialogs and not snap.get("confirmation"):
             return OrderResult("verification", "存在未识别的订单提示，请在官方页面检查")
         # An empty view cannot prove that an in-flight or externally created
@@ -918,6 +924,8 @@ class OrderPage:
         expected_relative = deadline_minutes(expected)
         if expected_relative is not None:
             return deadline_minutes(actual) == expected_relative
+        if not re.fullmatch(r"\d{4}(?:年\d{1,2}月\d{1,2}日|-\d{1,2}-\d{1,2})\s+(?:[01]\d|2[0-3]):[0-5]\d", actual.strip()):
+            return False
         expected_date = normalized_date(expected) or travel_date
         expected_time = re.search(r"\d{2}:\d{2}", expected)
         actual_time = re.search(r"\d{2}:\d{2}", actual)
@@ -942,7 +950,7 @@ class OrderPage:
                        if option.is_displayed() and option.is_enabled() and option.get_attribute("aria-disabled") != "true"
                        and "disabled" not in (option.get_attribute("class") or "").split()
                        and self.deadline_matches(option.text, deadline, travel_date)]
-            if len(options) == 1:
+            if len(options) == 1 and not self.action_stopped():
                 options[0].click()
                 return bool(self.poll(lambda: self.deadline_matches(self.snapshot().get("deadline", ""), deadline, travel_date), 2))
         return False
@@ -952,13 +960,13 @@ class OrderPage:
         from railwatch_selectors import ACTION_READY_JS
         snap = self.snapshot() if snap is None else snap
         if (intent.kind != "alternate" or not snap.get("formReady") or snap.get("verification")
-                or snap.get("processing") or snap.get("orders") or not self.verify_form(intent, confirmation=True)):
+                or needs_person(snap) or snap.get("processing") or snap.get("orders") or not self.verify_form(intent, confirmation=True)):
             return None
         candidate = self.driver.execute_script(ACTION_READY_JS + r"""
-          const txt=e=>(e?.innerText||'').replace(/\s+/g,'').trim();
-          const dialogs=[...document.querySelectorAll('.dhtmlx_window_active,.layui-layer,.modal,[role="dialog"],.up-box')]
-            .filter(rwActionReady);
-          if(dialogs.length!==1)return null;
+          const txt=e=>(e?.innerText||'').replace(/\n/g,'').trim();
+          const dialogs=[...document.querySelectorAll('.dhtmlx_window_active,.layui-layer,.modal,[role="dialog"],[role="alertdialog"],.up-box')]
+            .filter(e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible');
+          if(dialogs.length!==1 || !rwActionReady(dialogs[0]))return null;
           const dialog=dialogs[0];
           if(!dialog.matches('.dzp-confirm > .modal')||txt(dialog.querySelector('.modal-tit'))!=='提示')return null;
           const info=dialog.querySelector('.modal-bd .msg-info');
@@ -968,43 +976,56 @@ class OrderPage:
           const expected=`1、您的候补购票需求截止兑现时间为${deadline}，兑现成功车票视为已购车票，退改签按既有规则办理。`+
             '2、候补需求车次与已购其他车次时间冲突时，乘车日期在春运期间的，行程冲突车票将不予兑现；其他乘车日期仍将按您需求兑现候补车票，由此造成车票退改签时，按既有退改签规则办理。'+
             '3、请使用候补订单查询功能及时确认订单状态，交易结果以查询结果为准，合理规划出行时间，避免漏乘。';
-          if(!deadline||txt(info)!==expected)return null;
-          const buttons=[...dialog.querySelectorAll('.modal-ft a.ok.btn-primary')].filter(rwActionReady);
-          const cancel=[...dialog.querySelectorAll('.modal-ft a.cancel')].filter(rwActionReady);
-          return buttons.length===1&&txt(buttons[0])==='确定'&&cancel.length===1&&txt(cancel[0])==='取消'
-            ? {deadline,button:buttons[0]} : null;
+          const controls=[...dialog.querySelectorAll('button,a,input,select,textarea,[role=button],[role=checkbox]')]
+            .filter(e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible');
+          if(!deadline || txt(info)!==expected || txt(dialog)!=='提示'+expected+'取消确定' ||
+              controls.length!==3 || !controls.every(rwActionReady))return null;
+          const [close,cancel,ok]=controls;
+          return dialog.querySelector(':scope > a.modal-close, .modal-hd > a.modal-close') === close && !txt(close) &&
+            cancel.matches('.modal-ft a.btn.cancel') && txt(cancel)==='取消' &&
+            ok.matches('.modal-ft a.btn.btn-primary.ok') && txt(ok)==='确定'
+            ? {deadline,button:ok} : null;
         """)
-        if (isinstance(candidate, dict) and self.deadline_matches(candidate.get("deadline", ""), intent.deadline, intent.date)):
+        if (isinstance(candidate, dict)
+                and self.deadline_matches(candidate.get("deadline"), intent.deadline, intent.date)):
             return candidate.get("button")
         return None
 
     def confirm_quiet_car(self, intent):
-        """Automatic waitlist authorization includes this observed official advisory."""
+        """The quiet car notice is a distinct step and never opts into future choices."""
         from railwatch_selectors import ACTION_READY_JS
         snap = self.snapshot()
-        if intent.kind != "alternate" or intent.seat != "二等座" or not snap.get("quietCar") or snap.get("verification"):
+        key = (intent.intent_id, "quiet")
+        if (self.action_stopped() or key in self._attempted or intent.kind != "alternate" or intent.seat != "二等座"
+                or not snap.get("quietCar") or needs_person(snap) or snap.get("processing") or snap.get("orders")):
             return False
-        button = self.driver.execute_script(ACTION_READY_JS + r"""
+        script = ACTION_READY_JS + r"""
           const root=document.querySelector('#content_defaultwarningAlert_id');
-          const txt=e=>(e?.innerText||'').replace(/\s+/g,'').trim();
+          const txt=e=>(e?.innerText||'').replace(/\n/g,'').trim();
           const expected='选择该车次二等座可能候补到“静音车厢”席位，是否继续选择？'+
             '在静音车厢内须保持安静，动作轻柔避免产生噪声；将手机等电子设备调至静音或振动状态；在接打电话或相互交谈时离开静音车厢；在使用电子设备时佩戴耳机或关闭音源外放功能；携带儿童出行的旅客照看好孩子，避免喧哗、哭闹。';
           const complete='温馨提示关闭'+expected+'记住我的选择，不再提示取消选择仍然选择';
           if(!rwActionReady(root)||txt(root)!==complete)return null;
           const dialogs=[...document.querySelectorAll('.modal,.up-box,[role="dialog"],.dhtmlx_window_active,.layui-layer')].filter(rwActionReady);
-          if(dialogs.some(e=>e!==root&&!e.contains(root)&&!root.contains(e)))return null;
+          const remember=root.querySelectorAll('input[type=checkbox]');
+          if(dialogs.length!==1||dialogs[0]!==root||remember.length!==1||remember[0].checked||
+              root.querySelectorAll('a,button,[role=button],input').length!==4)return null;
           const yes=[...root.querySelectorAll('#qd_closeDefaultWarningWindowDialog_id')].filter(rwActionReady);
           const no=[...root.querySelectorAll('#qd_cancelDefaultWarningWindowDialog_id')].filter(rwActionReady);
           return yes.length===1&&txt(yes[0])==='仍然选择'&&no.length===1&&txt(no[0])==='取消选择'?yes[0]:null;
-        """)
-        if button is None or self.action_stopped():
+        """
+        button = self.driver.execute_script(script)
+        if button is None or self.dispatch_stopped():
             return False
-        self.mark("alternate_quiet_confirm")
-        if self.action_stopped():
+        self._attempted.add(key)
+        marker = self.mark("alternate_quiet_confirm")
+        if (self.driver.execute_script(script) != button or needs_person(self.snapshot()) or self.action_stopped()):
             return False
         button.click()
-        self.log("已自动确认官网静音车厢提示，继续核对原候补行程。")
-        return bool(self.poll(lambda: not self.snapshot().get("quietCar"), 3))
+        if not self.poll(lambda: not self.snapshot().get("quietCar"), 3):
+            return False
+        self.mark("alternate_quiet_accepted", {"marker_sequence": str(marker)})
+        return True
 
     def wait_result(self, intent, submitted=True, timeout=None, *, known_id="", confirm_alternate=False):
         """Observe in-flight orders; only an unrecognized page can time out.
@@ -1019,42 +1040,32 @@ class OrderPage:
         cap = getattr(self, "_probe_deadline", None)
         deadline = started + timeout if cap is None else min(started + timeout, cap)
         next_progress_log = started
-        confirm_until = None
         while True:
             snap = self.snapshot()
             result = self._result_with_alternate_details(snap, intent, submitted=submitted, known_id=known_id)
             if (intent.kind == "alternate" and submitted and result.status == "unknown"
                     and snap.get("alternateCheckout") and not self.stop()):
                 return self.probe_submitted_alternate(intent, known_id)
+            if snap.get("processing") or snap.get("queueFailed"):
+                confirm_alternate = False
             if confirm_alternate and result.status in ("unknown", "verification") and not self.stop():
                 confirmation = self.alternate_confirmation(intent, snap)
                 if confirmation is not None:
-                    # One delivered attempt only: a lost click acknowledgement must
-                    # never replay a confirmation that may already have created an order.
-                    if self.action_stopped():
+                    key = (intent.intent_id, "deadline")
+                    if key in self._attempted or self.dispatch_stopped():
                         return self._stopped_result(True)
-                    self.mark("alternate_confirm_attempt")
-                    if self.action_stopped():
-                        return self._stopped_result(True)
+                    self._attempted.add(key)
+                    marker = self.mark("alternate_confirm_attempt")
+                    if (self.action_stopped() or self.alternate_confirmation(intent) != confirmation
+                            or self.action_stopped()):
+                        return OrderResult("verification", "候补确认页面或授权已变化，请人工核实")
                     try:
                         confirmation.click()
                     except (ElementClickInterceptedException, StaleElementReferenceException):
-                        # WebDriver refused the click before dispatch (an overlay or a
-                        # re-rendered dialog), so nothing reached the official page.
-                        self.mark("alternate_confirm_rejected")
-                        self.log("候补确认按钮暂时无法点击，正在重新核对确认提示。")
-                    else:
-                        confirm_alternate = False
-                        continue
-                # Only on the submitted form, before any order card: re-reading order
-                # details would repeat their clicks and could adopt a changed identity.
-                if (result.status == "verification" and snap.get("dialogs") and snap.get("formReady")
-                        and not snap.get("orders") and not snap.get("verification")):
-                    now = time.monotonic()
-                    confirm_until = confirm_until or now + self.ALTERNATE_CONFIRMATION_GRACE
-                    if now < confirm_until:
-                        self.wait(min(self.RESULT_POLL_INTERVAL, confirm_until - now))
-                        continue
+                        self.mark("alternate_confirm_rejected", {"marker_sequence": str(marker)})
+                        return OrderResult("verification", "候补确认未送达，请人工核实")
+                    confirm_alternate = False
+                    continue
             if result.status != "unknown" or self.stop():
                 return result
             now = time.monotonic()
@@ -1067,69 +1078,65 @@ class OrderPage:
                     self.log(f"官方仍在排队或处理订单，已等待 {int(now - started)} 秒，正在自动核对结果。")
                     next_progress_log = now + 30
             elif now >= deadline:
-                self.log("暂未读到匹配的官方订单，已保留原订单记录，请在官方页面核对后继续处理。")
+                self.log("暂未读到匹配的官方订单，已保留原订单记录，请打开官网订单详情后继续核对。")
                 return result
             self.wait(min(self.RESULT_POLL_INTERVAL, max(0.01, deadline - now)))
 
-    def _click_regular_confirmation(self, confirm, intent):
-        """Retry only clicks rejected before dispatch; ambiguous receipts are observed."""
-        def click():
-            nonlocal confirm
-            if self.action_stopped():
-                return ConfirmationOutcome.REJECTED
-            if confirm is None:
-                result = self.result(intent, submitted=True)
-                if result.status != "unknown":
-                    return result
-                confirm = self.confirmation_button()
-            if confirm is None:
-                return None
-            token = uuid.uuid4().hex
-            try:
-                observed = self.driver.execute_script(CONFIRM_RECEIPT_JS, token, "observe") is True
-            except Exception:
-                observed = False
-            if self.action_stopped():
-                return ConfirmationOutcome.REJECTED
-            self.mark("regular_confirm_attempt")
+    @staticmethod
+    def _trip_heading_matches(heading, intent, times=()):
+        from datetime import date
+        if not isinstance(heading, str) or len(times) not in (0, 2):
+            return False
+        try:
+            day = date.fromisoformat(intent.date)
+        except ValueError:
+            return False
+        weekday = "一二三四五六日"[day.weekday()]
+        clock = r"(?:[01]\d|2[0-3]):[0-5]\d"
+        prefix = (rf"{re.escape(intent.date)}\s*(?:（(?:周|星期){weekday}）)?\s*"
+                  rf"{re.escape(intent.train_code)}次\s*{re.escape(intent.from_station)}站?")
+        suffix = rf"{re.escape(intent.to_station)}站?"
+        match = re.fullmatch(prefix + rf"(?:（({clock})开）)?\s*[-—]\s*" +
+                             suffix + rf"(?:（({clock})到）)?", heading)
+        return bool(match and bool(match[1]) == bool(match[2]) and
+                    (not times or match.groups() == tuple(times)))
+
+    def _regular_prompt_matches(self, button, intent):
+        snap = self.snapshot()
+        if (not button or not snap or needs_person(snap) or intent.kind != "regular" or not intent.passengers
+                or any(snap.get(k) for k in ("orders", "processing", "quietCar", "queueFailed"))):
+            return False
+        heading = self.driver.execute_script(REGULAR_PROMPT_JS, button, list(intent.passengers), intent.seat)
+        return self._trip_heading_matches(heading, intent, self.trip_times)
+
+    def _click_regular_confirmation(self, confirm, intent, *, direct_prefill=False):
+        if (self.action_stopped() or intent.intent_id in self._attempted
+                or not self._regular_prompt_matches(confirm, intent)):
+            return OrderResult("verification", "普通单核对提示未与本次授权逐字匹配，请人工核实")
+        if self.dispatch_stopped():
+            return self._stopped_result(True)
+        self._attempted.add(intent.intent_id)
+        if direct_prefill:
+            self.mark("regular_submit")
             if self.action_stopped():
                 return self._stopped_result(True)
-            try:
-                confirm.click()
-            except (ElementClickInterceptedException, StaleElementReferenceException):
-                # WebDriver rejected the action before it reached the button.
-                # Reacquire after an overlay/DOM update instead of asking the user.
-                confirm = None
-                return None
-            except Exception:
-                self.log("确认购买点击回执异常，将等待并核对订单结果，不自动重复确认。")
-                return ConfirmationOutcome.UNKNOWN
-            if observed:
-                try:
-                    delivered = self.driver.execute_script(CONFIRM_RECEIPT_JS, token, "read")
-                    if delivered is False:
-                        if self.stop():
-                            return ConfirmationOutcome.REJECTED
-                        result = self.result(intent, submitted=True)
-                        if result.status != "unknown":
-                            return result
-                        if self.action_stopped():
-                            return ConfirmationOutcome.REJECTED
-                        self.mark("regular_confirm_attempt")
-                        self.log("浏览器点击未触发确认按钮，正在直接触发该按钮的点击事件。")
-                        if self.action_stopped():
-                            return self._stopped_result(True)
-                        delivered = self.driver.execute_script(CONFIRM_RECEIPT_JS, token, "dispatch")
-                    if delivered is True:
-                        self.mark("regular_confirm_dispatched")
-                        self.log("确认按钮点击事件已触发，正在等待官方订单结果。")
-                        return ConfirmationOutcome.DISPATCHED
-                except Exception:
-                    self.log("确认按钮事件回读失败，将核对订单结果，不重复点击。")
-            self.log("确认点击结果未知，将保留当前页面并核对订单，不重复点击。")
-            return ConfirmationOutcome.UNKNOWN
-
-        return click() or self.poll(click, timeout=5) or ConfirmationOutcome.REJECTED
+        token = uuid.uuid4().hex
+        self.mark("regular_confirm_attempt")
+        try:
+            if self.action_stopped():
+                return self._stopped_result(True)
+            if (not self._regular_prompt_matches(confirm, intent)
+                    or self.driver.execute_script(CONFIRM_RECEIPT_JS, token, "observe") is not True
+                    or self.action_stopped()):
+                return OrderResult("verification", "确认前页面或授权已变化，请人工核实")
+            confirm.click()
+            if self.driver.execute_script(CONFIRM_RECEIPT_JS, token, "read") is True:
+                self.mark("regular_confirm_dispatched")
+                return ConfirmationOutcome.DISPATCHED
+        except Exception:
+            pass
+        self.log("确认结果未知，将保留当前页面并核对订单，不重复点击。")
+        return ConfirmationOutcome.UNKNOWN
 
     def _post_submit(self, intent, confirmed_clicked):
         """Resolve the outcome after the official submit/confirm step.
@@ -1151,7 +1158,7 @@ class OrderPage:
             return result  # Do not navigate away while the official queue is active.
         if snap.get("confirmation"):
             return OrderResult("verification",
-                               "官方确认流程尚未结束，请保留当前页面核对官方订单，再点击“继续处理”；请勿重复提交。")
+                               "官方确认流程尚未结束，请保留当前页面核对官方订单，再点击“继续核对”；请勿重复提交。")
         if confirmed_clicked and not self.stop():
             if temporary_error:
                 # Re-read before navigating: a captcha or queue may have replaced
@@ -1170,7 +1177,7 @@ class OrderPage:
         result = self._result_with_alternate_details(snap, intent, known_id=known_id, allow_empty=allow_empty)
         if result.status not in ("unknown", "verification") or not navigate:
             return result
-        if snap.get("quietCar"):
+        if snap.get("quietCar") or needs_person(snap) and not transient_order_error(snap) or trip_conflict_rejection(snap):
             return result
         if automatic and not transient_order_error(snap):
             return self.wait_result(intent, known_id=known_id) if snap.get("processing") else result
@@ -1217,8 +1224,8 @@ class OrderPage:
                     result = self.wait_result(intent, known_id=known_id, timeout=self.RECOVERY_TAB_TIMEOUT)
                     if result.status != "unknown" or self.stop():
                         return result
-            return OrderResult("unknown", "未找到匹配订单；请在官方未完成／未出行／历史订单中核对后继续处理"
-                               if intent.kind == "regular" else "未找到匹配候补；请在官方待支付／待兑现／已处理订单中核对后继续处理",
+            return OrderResult("unknown", "未找到匹配订单；请在官方未完成／未出行／历史订单中核对后继续核对"
+                               if intent.kind == "regular" else "未找到匹配候补；请在官方待支付／待兑现／已处理订单中核对后继续核对",
                                order_id=known_id)
         except TaskCancelled:
             raise
@@ -1312,6 +1319,7 @@ class OrderPage:
             if self.action_stopped():
                 return self._stopped_result(submitted)
             if button is not None:
+                if self.dispatch_stopped(): return self._stopped_result(False)
                 button.click()
             def ready():
                 snap = self.snapshot()
@@ -1326,10 +1334,12 @@ class OrderPage:
             if people: return people
             stage = "选择乘车人"
             timing.step("passengers")
+            if self.action_stopped(): return self._stopped_result(False)
             if not self.prepare_people(intent):
                 return OrderResult("verification", self._people_error)
             stage = "选择席别"
             timing.step("seats")
+            if self.action_stopped(): return self._stopped_result(False)
             if not self.select_regular_seats(intent):
                 return OrderResult("verification", "尚未点击提交订单：席别选项未能唯一匹配，请检查官方页面")
             stage = "核对订单信息"
@@ -1338,19 +1348,23 @@ class OrderPage:
                 self.log("回读核对未通过，已停止自动提交：" + self.form_mismatch_report(intent))
                 return OrderResult("verification", "车次、日期、区间、乘客、成人票种或席别回读不一致，尚未提交订单")
             submit = self.button(("#submitOrder_id",))
-            if not submit: return OrderResult("not_submitted", "提交按钮不可用", no_order=True)
+            if not submit: return precheck_failure("提交按钮不可用")
             interrupted = self._pre_submit_result(intent)
             if interrupted: return interrupted
-            if self.action_stopped(): return self._stopped_result(False)
+            if self.dispatch_stopped(): return self._stopped_result(False)
             stage = "提交订单"
             timing.step("submit")
             self.mark("regular_submit")
             submitted = True  # Set before click: a transport error may follow a successful action.
             if self.action_stopped(): return self._stopped_result(True)
+            if not self.verify_form(intent) or self._pre_submit_result(intent) or self.action_stopped():
+                return OrderResult("verification", "提交前页面已变化，请人工核实")
             submit.click()
             timing.step("confirmation_wait")
             def confirm_or_result():
                 result = self.result(intent, submitted=True)
+                if result.evidence.get("queue"):
+                    return result
                 return result if result.status != "unknown" else self.button(("#qr_submit_id",))
             # Stop cancels further clicks, including confirmation. The durable
             # submit marker remains available for read-only reconciliation.
@@ -1364,6 +1378,8 @@ class OrderPage:
             if confirm:
                 if self.action_stopped():
                     return self._stopped_result(submitted)
+                if not self._regular_prompt_matches(confirm, intent):
+                    return OrderResult("verification", "普通单提示内容不符，请人工核实")
                 timing.step("confirmation_action")
                 if seat_preference != "无偏好":
                     try:
@@ -1373,12 +1389,8 @@ class OrderPage:
                         applied = False
                     self.log(f"座位偏好已回读确认：{seat_preference}" if applied else
                              f"未能应用座位偏好（{seat_preference}），当前页面不支持或可选位置不足，将按官方分配继续。")
-                # 核对已在点击“提交订单”前完成。弹窗打开时再回读会把乘客在背景页
-                # 和弹窗表格里各读一遍（名单必然不一致），只会白白错失抢票窗口，
-                # 因此自动化模式下弹窗出现后直接确认提交。
                 if self.action_stopped():
                     return self._stopped_result(submitted)
-                self.log("官方确认弹窗已出现，直接点击“确认”提交订单。")
                 stage = "确认订单"
                 confirmation = self._click_regular_confirmation(confirm, intent)
                 if isinstance(confirmation, OrderResult):
@@ -1392,7 +1404,7 @@ class OrderPage:
                      + ("已尝试提交，需要核对官方订单。" if submitted else "尚未点击提交订单。"))
             result = self.result(intent, submitted=submitted)
             if not submitted and result.status == "unknown":
-                return OrderResult("verification", f"尚未点击提交订单：{stage}失败，请检查官方页面后继续处理")
+                return OrderResult("verification", f"尚未点击提交订单：{stage}失败，请检查官方页面后继续核对")
             return result
         finally:
             self._save_timing(intent, timing)
@@ -1407,6 +1419,7 @@ class OrderPage:
                 return self._stopped_result(submitted)
             # One seat-specific button has already been chosen by the query adapter.
             if button is not None:
+                if self.dispatch_stopped(): return self._stopped_result(False)
                 self.mark("alternate_first_action")
                 if self.action_stopped(): return self._stopped_result(False)
                 button.click()
@@ -1439,19 +1452,22 @@ class OrderPage:
             if people: return people
             timing.step("passengers")
             stage = "选择乘车人"
+            if self.action_stopped(): return self._stopped_result(False)
             if not self.prepare_people(intent):
                 return OrderResult("verification", self._people_error)
             timing.step("deadline")
             stage = "选择截止兑现时间"
             options = self.alternate_options()
+            if self.action_stopped(): return self._stopped_result(False)
             if not self.set_deadline(intent.deadline, intent.date, options):
                 review = form_review(intent, options, self.snapshot(), self.trip_route)
                 if review["deadline_options"]:
                     self.mark("alternate_options", review)
-                return OrderResult("verification", "所选截止时间不在当前官网选项中或未能回读，请在订单中心重选后继续原方案",
+                return OrderResult("verification", "所选截止时间不在当前官网选项中或未能回读，请核实后回到行程设置修改并重新授权",
                                    review={**review, "deadline_reselection": True})
             from railwatch_new_trains import set_new_trains
             stage = "设置新增列车条件"
+            if self.action_stopped(): return self._stopped_result(False)
             set_new_trains(self, intent)
             timing.step("readback")
             stage = "核对候补信息"
@@ -1461,8 +1477,8 @@ class OrderPage:
             # Wait only for the official submit control: the success rate is a
             # display-only estimate and must never delay the submission.
             submit = self.poll(lambda: self.button(("#toPayBtn",)), 3)
-            if self.stop(): return OrderResult("not_submitted", "提交前已停止", no_order=True)
-            if not submit: return OrderResult("not_submitted", "候补提交按钮不可用", no_order=True)
+            if self.stop(): return precheck_failure("提交前已停止")
+            if not submit: return precheck_failure("候补提交按钮不可用")
             snap, options = self.snapshot(), self.alternate_options()
             interrupted = self._pre_submit_result(intent, snap)
             if interrupted: return interrupted
@@ -1471,12 +1487,15 @@ class OrderPage:
             review = form_review(intent, options, snap, self.trip_route)
             review["form_signature"] = self.verified_alternate_signature
             self.mark("alternate_form", review)
-            if self.action_stopped(): return self._stopped_result(False)
+            if self.dispatch_stopped(): return self._stopped_result(False)
             timing.step("submit")
             stage = "提交候补订单"
             self.mark("alternate_submit")
             submitted = True
             if self.action_stopped(): return self._stopped_result(True)
+            if (not self.verify_form(intent, confirmation=True) or self._pre_submit_result(intent)
+                    or self.alternate_signature(self.snapshot()) != self.verified_alternate_signature or self.action_stopped()):
+                return OrderResult("verification", "候补提交前页面已变化，请人工核实")
             submit.click()
             timing.step("result_wait")
             return self.wait_result(intent, confirm_alternate=True)
@@ -1495,7 +1514,7 @@ class OrderPage:
                      + ("已尝试提交，需要核对官方订单。" if submitted else "尚未点击提交订单。"))
             result = self.result(intent, submitted=submitted)
             if not submitted and result.status == "unknown":
-                return OrderResult("verification", f"尚未点击提交订单：{stage}失败，请在官方页面检查后继续原候补")
+                return OrderResult("verification", f"尚未点击提交订单：{stage}失败，请在官方页面检查后继续核对")
             return result
         finally:
             self._save_timing(intent, timing)
@@ -1516,6 +1535,6 @@ class OrderPage:
 
     @staticmethod
     def _stopped_result(submitted):
-        return OrderResult("unknown" if submitted else "not_submitted",
-                           "已停止后续操作；已尝试提交，请在当前官方页面核对原订单，请勿重复提交"
-                           if submitted else "已停止，尚未点击提交订单", no_order=not submitted)
+        if not submitted:
+            return precheck_failure("已停止，尚未点击提交订单")
+        return OrderResult("unknown", "已停止后续操作；已尝试提交，请在当前官方页面核对原订单，请勿重复提交")

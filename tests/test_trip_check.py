@@ -1,4 +1,4 @@
-"""启动前已购行程检查：宁可漏报，不误拦；只读，读不到只警告。"""
+"""启动前已购行程检查：只读，未能完整核实即停止自动交易。"""
 from contextlib import nullcontext
 import datetime as dt
 import json
@@ -387,6 +387,7 @@ class BridgeTripCheckTests(unittest.TestCase):
         task = MonitorTask(dict(config), SALE if config.get("timer_enabled") else None)
         bridge._task = task
         bridge.driver = Mock()
+        bridge.driver.execute_async_script.return_value = "a" * 64
         bridge._notify_async = Mock()
         clock = patch("railwatch_bridge.time.time", return_value=now)
         clock.start()
@@ -397,7 +398,7 @@ class BridgeTripCheckTests(unittest.TestCase):
 
     def check(self, bridge, task, orders, reason=None):
         def read_orders(page, *, budget, timing):
-            timing.update(self.TIMING, **({"reason": reason} if reason else {}))
+            timing.update(self.TIMING, complete=not reason, **({"reason": reason} if reason else {}))
             return orders
         with patch("railwatch_bridge.read_existing_orders", side_effect=read_orders) as read:
             blocked = bridge._existing_trip_blocks(bridge.driver, task.config, task)
@@ -443,18 +444,18 @@ class BridgeTripCheckTests(unittest.TestCase):
         self.assertTrue(blocked)
         self.assertEqual(self.results(bridge, task)[0]["result"], "conflict")
 
-    def test_unreadable_orders_only_warn_and_record_where_the_time_went(self):
+    def test_unreadable_orders_stop_and_record_where_the_time_went(self):
         bridge, task, _ = self.bridge()
         logs = []
         bridge.log = lambda message, level="INFO": logs.append((level, message))
         blocked, _ = self.check(bridge, task, None, reason="budget")
-        self.assertFalse(blocked)
-        self.assertFalse(task.cancel.is_set())
+        self.assertTrue(blocked)
+        self.assertTrue(task.cancel.is_set())
         self.assertEqual(self.results(bridge, task), [{"result": "unreadable", "reason": "budget", **self.TIMING}])
-        self.assertEqual(logs, [("WARN", "未能读取官方未出行订单（超出检查时限；打开订单页 7.2 秒，等待标签 0.0 秒，读取未出行订单 0.3 秒），"
-                                         "已跳过已购行程检查，任务继续；请自行确认未重复购票。")])
+        self.assertIn("超出检查时限", logs[0][1])
+        self.assertIn("停止", logs[0][1])
 
-    def test_failed_read_only_warns_with_the_error_type_and_no_account_data(self):
+    def test_failed_read_stops_with_the_error_type_and_no_account_data(self):
         bridge, task, _ = self.bridge()
         logs = []
         bridge.log = lambda message, level="INFO": logs.append((level, message))
@@ -462,8 +463,8 @@ class BridgeTripCheckTests(unittest.TestCase):
             timing["navigation_ms"] = 20000
             raise RuntimeError("样本乘客1 EDEMOORDER1")
         with patch("railwatch_bridge.read_existing_orders", side_effect=fail):
-            self.assertFalse(bridge._existing_trip_blocks(bridge.driver, task.config, task))
-        self.assertFalse(task.cancel.is_set())
+            self.assertTrue(bridge._existing_trip_blocks(bridge.driver, task.config, task))
+        self.assertTrue(task.cancel.is_set())
         self.assertEqual(self.results(bridge, task), [{"result": "unreadable", "navigation_ms": 20000, "reason": "RuntimeError"}])
         self.assertIn("读取中断（RuntimeError）；打开订单页 20.0 秒", logs[0][1])
         self.assertNotIn("样本乘客1", str(logs))
@@ -479,6 +480,8 @@ class BridgeTripCheckTests(unittest.TestCase):
         bridge, task, _ = self.bridge()
         tabs = FakeTabs([], [])
         bridge.driver = tabs.driver
+        tabs.driver.execute_script.side_effect = None
+        tabs.driver.execute_async_script.return_value = "a" * 64
         navigation_error = TimeoutException("navigation failed")
         tabs.driver.get.side_effect = navigation_error
         tabs.fail_original_tab_restore(InvalidSessionIdException("browser session closed"))
@@ -494,6 +497,8 @@ class BridgeTripCheckTests(unittest.TestCase):
         bridge, task, _ = self.bridge()
         tabs = FakeTabs([], [])
         bridge.driver = tabs.driver
+        tabs.driver.execute_script.side_effect = None
+        tabs.driver.execute_async_script.return_value = "a" * 64
         tabs.driver.get.side_effect = RuntimeError("navigation failed")
         tabs.fail_original_tab_restore(NoSuchWindowException("original tab closed"))
         self.assertTrue(bridge._existing_trip_blocks(bridge.driver, task.config, task))
@@ -502,11 +507,93 @@ class BridgeTripCheckTests(unittest.TestCase):
         self.assertEqual(tabs.closed, ["temporary"])
         self.assertEqual(tabs.driver.timeouts.page_load, 30)
 
+    def test_blank_untraveled_panel_is_not_a_confirmed_empty_list(self):
+        for empty in (True, False):
+            with self.subTest(empty=empty):
+                tabs = FakeTabs([], [])
+                tabs.page.expected_account = "a" * 64
+                tabs.driver.execute_async_script.return_value = "a" * 64
+                tabs.driver.execute_script.side_effect = lambda js: {"active": [tabs.active], "loading": 0, "empty": empty}
+                timing = {}
+                self.assertEqual(tabs.read(timing=timing), [] if empty else None)
+                self.assertEqual(timing.get("complete") is True, empty)
+
+    def test_account_requires_official_conf_and_uses_only_an_ephemeral_digest(self):
+        from railwatch_trip_check import account_identity
+        driver = Mock()
+        driver.execute_script.return_value = None
+        driver.execute_async_script.return_value = "a" * 64
+        self.assertEqual(account_identity(driver), "a" * 64)
+        script = driver.execute_async_script.call_args.args[0]
+        for part in ("/otn/login/conf", "POST", "AbortController", "is_login", "user_name", "SHA-256"):
+            self.assertIn(part, script)
+        self.assertNotIn("data-account-id", script)
+        for value in ("plaintext", "", None, {}, "a" * 65):
+            driver.execute_async_script.return_value = value
+            self.assertIsNone(account_identity(driver))
+        driver.execute_async_script.side_effect = TimeoutException("sensitive")
+        self.assertIsNone(account_identity(driver))
+
+    def test_only_recent_same_document_proof_can_be_reused_and_never_extends_itself(self):
+        from railwatch_trip_check import account_identity
+        cache, driver = {}, Mock()
+        proof = {"digest": "a" * 64, "stamp": "b" * 64}
+        driver.execute_async_script.side_effect = [proof, {"reuse": True}, {"reuse": True}, proof, None]
+        with patch("railwatch_trip_check.time.monotonic", return_value=100) as tick:
+            def read():
+                return account_identity(driver, page_check=True, cache=cache)
+            self.assertEqual(read(), proof["digest"])
+            tick.return_value = 101
+            self.assertEqual(read(), proof["digest"])
+            self.assertEqual(driver.execute_async_script.call_args.args[-1], proof["stamp"])
+            tick.return_value = 102
+            self.assertIsNone(read())
+            self.assertEqual(driver.execute_async_script.call_args.args[-1], "")
+            self.assertEqual(cache, {})
+            self.assertEqual(read(), proof["digest"])
+            self.assertIsNone(account_identity(driver, cache=cache))
+            self.assertEqual(len(driver.execute_async_script.call_args.args), 3)
+
+    def test_positive_read_is_bound_to_the_authorized_account_and_task(self):
+        for kind in ("regular", "alternate"):
+            with self.subTest(kind=kind):
+                bridge, task, _ = self.bridge({**CONFIG, "auto_submit": True, "auto_alternate": True})
+                self.assertFalse(self.check(bridge, task, [])[0])
+                self.assertFalse(bridge._execution_allowed(task, bridge.driver, kind))
+                task.confirmed = True
+                self.assertTrue(bridge._execution_allowed(task, bridge.driver, kind))
+                bridge.driver.execute_async_script.return_value = "b" * 64
+                self.assertFalse(bridge._execution_allowed(task, bridge.driver, kind))
+                self.assertTrue(task.cancel.is_set())
+                bridge.driver.execute_async_script.return_value = "a" * 64
+                self.assertFalse(bridge._execution_allowed(task, bridge.driver, kind))
+                bridge.driver.get.assert_not_called()
+        for identities in ([None], ["a" * 64, "b" * 64]):
+            bridge, task, _ = self.bridge()
+            bridge.driver.execute_async_script.side_effect = identities
+            self.assertTrue(self.check(bridge, task, [])[0])
+            self.assertIsNone(task.checked_account)
+
+    def test_incomplete_preflight_blocks_every_transaction(self):
+        for mode in ("auto_submit", "auto_alternate", "prefill"):
+            for reason in ("skipped", "budget", "partial", "exception"):
+                with self.subTest(mode=mode, reason=reason):
+                    config = {**CONFIG, "auto_submit": mode != "auto_alternate",
+                              "auto_alternate": mode == "auto_alternate", "prefill_enabled": mode == "prefill"}
+                    bridge, task, _ = self.bridge(config, now=SALE - (1 if reason == "skipped" else 600))
+                    if reason == "exception":
+                        with patch("railwatch_bridge.read_existing_orders", side_effect=RuntimeError):
+                            blocked = bridge._existing_trip_blocks(bridge.driver, config, task)
+                    else:
+                        blocked, _ = self.check(bridge, task, [] if reason == "partial" else None, reason)
+                    self.assertTrue(blocked)
+                    self.assertTrue(task.cancel.is_set())
+
     def test_check_is_skipped_close_to_the_sale_without_touching_the_browser(self):
         lead = ORDER_POLICIES["trip_check_min_lead_seconds"]
         bridge, task, _ = self.bridge(now=SALE - lead + 1)
         blocked, read = self.check(bridge, task, [card()])
-        self.assertFalse(blocked)
+        self.assertTrue(blocked)
         read.assert_not_called()
         self.assertEqual(self.results(bridge, task), [{"result": "skipped"}])
         bridge, task, _ = self.bridge(now=SALE - lead)
@@ -525,12 +612,12 @@ class BridgeTripCheckTests(unittest.TestCase):
         bridge, task, _ = self.bridge()
         with patch.dict("railwatch_policies.ORDER_POLICIES", {"trip_check_enabled": False}):
             blocked, read = self.check(bridge, task, [card()])
-        self.assertFalse(blocked)
+        self.assertTrue(blocked)
         read.assert_not_called()
         bridge, task, _ = self.bridge()
         bridge.order_journal.begin("earlier", OrderIntent("regular", "G1", "2026-11-24", "北京南", "上海虹桥", "二等座", ("样本乘客1",)), {})
         blocked, read = self.check(bridge, task, [card()])
-        self.assertFalse(blocked)
+        self.assertTrue(blocked)
         read.assert_not_called()
 
     def test_cached_station_pairs_require_the_same_query_and_travel_date(self):

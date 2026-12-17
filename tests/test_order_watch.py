@@ -40,6 +40,8 @@ class OrderWatchTests(unittest.TestCase):
         return OrderResult(status, order_id="E123456", evidence={"matched": True})
 
     def observe(self, previous="active"):
+        if previous == "active" and not self.bridge.order_journal.pending()["official_status"]:
+            self.bridge.order_journal.record(self.intent, self.result("pending_payment"))
         initial = self.bridge.order_journal.record(self.intent, self.result(previous))
         with patch("railwatch_bridge.OrderPage", return_value=self.page):
             self.bridge._observe_order(self.task, Mock(), self.intent, initial)
@@ -69,6 +71,7 @@ class OrderWatchTests(unittest.TestCase):
         self.bridge._check_session_for_task = Mock(return_value=True)
         self.bridge._valid_dates = Mock(return_value=[self.intent.date])
         self.bridge._start_monitor_heartbeat = Mock()
+        self.bridge.order_journal.record(self.intent, self.result("pending_payment"))
         monitor = Mock()
         monitor.run.side_effect = lambda: self.bridge._handle_order(
             self.intent, self.bridge.order_journal.record(self.intent, self.result("active")))
@@ -133,6 +136,7 @@ class OrderWatchTests(unittest.TestCase):
             return {"value": None}
 
         driver.execute.side_effect = execute
+        self.bridge.order_journal.record(self.intent, self.result("pending_payment"))
         previous = self.bridge.order_journal.record(self.intent, self.result("active"))
         with self.assertRaises(InvalidSessionIdException) as error:
             self.bridge._observe_order(self.task, driver, self.intent, previous)
@@ -299,6 +303,7 @@ class OrderWatchTests(unittest.TestCase):
         self.bridge._notify_async.assert_not_called()
 
     def test_failed_probes_back_off_without_overwriting_last_official_state(self):
+        self.bridge.order_journal.record(self.intent, self.result("pending_payment"))
         original = self.bridge.order_journal.record(self.intent, self.result("active"))
         def stop_after_failures(*args):
             self.task.cancel.set()
@@ -336,6 +341,46 @@ class OrderWatchTests(unittest.TestCase):
         self.assertTrue(self.task.cancel.is_set())
         self.assertEqual(self.bridge.order_journal.pending()["result"]["order_id"], "E123456")
         self.assertEqual(self.bridge.state.human_action["message"], "请重新登录")
+
+    def test_late_browser_result_belongs_to_old_intent_and_never_updates_new_task(self):
+        def late(*args):
+            self.task.cancel.set()
+            self.bridge._task = MonitorTask({})
+            self.bridge.state = replace(self.bridge.state, order={"status": "new-task"})
+            return self.result("fulfilled")
+        self.page.probe_known_order.side_effect = late
+        self.observe()
+        self.assertIsNone(self.bridge.order_journal.pending())
+        self.assertEqual(self.bridge.order_journal.history_detail(self.intent.intent_id)["summary"]["status"], "fulfilled")
+        self.assertEqual(self.bridge.state.order, {"status": "new-task"})
+        self.bridge._notify_async.assert_not_called()
+
+    def test_restart_and_continuous_use_identical_stale_payment_evidence(self):
+        journal = self.bridge.order_journal
+        old = self.result("pending_payment")
+        journal.record(self.intent, old)
+        self.page.probe_known_order.side_effect = lambda *_: self.task.cancel.set() or old
+        self.observe("active")
+        self.assertEqual(journal.pending()["result"]["status"], "active")
+        with patch.object(RailWatchBridge, "_ensure_driver", return_value=Mock()) as ensure:
+            restored = RailWatchBridge(self.bridge.data_dir)
+            self.addCleanup(restored.notification_service.close)
+            ensure.assert_not_called()
+            restored._notify_async = Mock()
+            restored._start_monitor_heartbeat = Mock()
+            restored._observe_order_legacy = Mock()
+            restored.driver = Mock()
+            task = restored._task = MonitorTask(self.task.config)
+            self.page.result.return_value = self.page.reconcile.return_value = old
+            with patch("railwatch_bridge.OrderPage", return_value=self.page):
+                restored._resume_order_worker(task, journal.pending())
+            self.assertEqual(journal.pending()["result"]["status"], "active")
+            self.assertEqual(restored.state.order["status"], "active")
+            summary = journal.history_detail(self.intent.intent_id)["summary"]
+            self.assertEqual((summary["official_status"], summary["last_check_status"],
+                              summary["verification"]), ("active", "pending_payment", "stale"))
+            self.assertFalse(any(call.kwargs.get("event_type") == "payment"
+                             for call in restored._notify_async.call_args_list))
 
     def test_stale_unpaid_state_cannot_regress_active_order(self):
         def read(*args):

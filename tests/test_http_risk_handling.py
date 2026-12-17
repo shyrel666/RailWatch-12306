@@ -85,6 +85,9 @@ class AmbiguousConfirmationTests(unittest.TestCase):
     def test_delayed_confirmation_receipt_is_resolved_without_reclick(self):
         intent = OrderIntent("regular", "G101", "2026-09-12", "北京", "上海", "二等座", ("张三",))
         page = OrderPage(Mock())
+        page.submission_allowed = lambda: True
+        page._regular_prompt_matches = Mock(return_value=True)
+        page.driver.execute_script.return_value = True
         page.snapshot = Mock(return_value={"formReady": True, "confirmation": True})
         page.result = Mock(return_value=OrderResult("unknown"))
         page.prepare_people = Mock(return_value=True)

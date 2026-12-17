@@ -18,7 +18,7 @@ from selenium.common.exceptions import (
 import railwatch_prefill as prefill
 from gui_12306_0 import TicketMonitor
 from railwatch_bridge import RailWatchBridge
-from railwatch_order_page import ConfirmationOutcome, OrderPage
+from railwatch_order_page import OrderPage
 from railwatch_orders import OrderIntent, OrderJournal, OrderResult
 from railwatch_prefill import (
     ArmedPrefillPlan,
@@ -183,8 +183,11 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
     def make_adapter(self):
         driver = Mock()
         adapter = PrefillAdapter(driver, wait=lambda _: None, now=lambda: SALE_1600)
+        adapter.execution_allowed = lambda: True
         adapter._detail_snapshot = Mock(
             return_value={
+                "cards": [{"train_code": c.train_code, "from_station": c.from_station, "to_station": c.to_station,
+                           "seats": [{"seat": c.seat, "buy_ready": True}]} for c in self.plan.candidates],
                 "passengers_text": "张三",
                 "dialogs": [],
                 "tabs": [
@@ -208,9 +211,33 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
             result = next(remaining)
             if result.no_order:
                 kind = "not_on_sale" if result.evidence.get("not_on_sale") else "sold_out"
-                page.mark("prefill_official_rejected", {"kind": kind})
+                page.mark("prefill_official_rejected", {"kind": kind, "marker_sequence": page.prefill_marker})
             return result
         return resolve
+
+    def test_stop_after_entry_marker_saves_non_delivery_without_starting_next_candidate(self):
+        adapter = self.make_adapter()
+        button = Mock()
+        adapter._wait_buy_button = Mock(return_value=button)
+        mark = self.journal.mark
+        adapter.stop = Mock(return_value=False)
+
+        def stop_on_marker(run, stage, *args):
+            sequence = mark(run, stage, *args)
+            if stage == "prefill_submit":
+                adapter.stop.return_value = True
+            return sequence
+
+        with patch.object(self.journal, "mark", side_effect=stop_on_marker):
+            outcome = adapter.execute_armed(self.plan, self.journal, "stop", BASE_CONFIG)
+        self.assertEqual(outcome.action, "handled")
+        self.assertEqual(outcome.last_result.status, "not_submitted")
+        self.assertEqual(outcome.last_result.evidence["no_order_basis"], "stoppedBeforeDispatch")
+        self.assertEqual(adapter._wait_buy_button.call_count, 1)
+        button.click.assert_not_called()
+        restored = OrderJournal(self.journal.filename)
+        self.assertIsNone(restored.pending())
+        self.assertEqual(restored.history_scan["state"], "clear")
 
     def test_unlock_timeout_writes_no_journal_order_and_falls_back(self):
         adapter = self.make_adapter()
@@ -320,7 +347,7 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
             outcome = adapter.execute_armed(self.plan, self.journal, "unlock-wait", BASE_CONFIG)
         marker = next(e for e in self.journal.run_events("unlock-wait") if e["stage"] == "prefill_submit")
         self.assertEqual(marker["detail"], {"train": "G8821", "seat": "二等座", "unlock_wait_ms": 750.0})
-        self.journal.dismiss(outcome.last_intent.intent_id)
+        self.assertFalse(self.journal.pending()["can_dismiss"])
 
     def test_fallback_logs_reason_train_and_seat_without_passenger_names(self):
         cases = [
@@ -339,37 +366,27 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
                 elif stage == "unrecognized_stage":
                     adapter._prepare_candidate_button = Mock(return_value=(None, stage))
                 outcome = adapter.execute_armed(self.plan, self.journal, stage, BASE_CONFIG)
-                self.assertEqual(outcome.action, "fallback_to_query")
+                if stage == "unlock_timeout":
+                    self.assertEqual(outcome.action, "fallback_to_query")
+                else:
+                    self.assertEqual((outcome.action, outcome.last_result.status), ("handled", "verification"))
+                    message = "预填页面或行程信息无法核实，请人工检查后重新授权。"
                 self.assertIsNone(self.journal.pending())
                 button.click.assert_not_called()
                 adapter.log.assert_called_once_with(f"G8821 二等座：{message}")
                 self.assertNotIn("张三", str(adapter.log.call_args_list))
                 self.assertNotIn("李四", str(adapter.log.call_args_list))
 
-    def test_previous_candidate_dialog_clears_on_second_poll_and_click_continues(self):
+    def test_unexpected_dialog_stops_without_switching_tab_or_retrying(self):
         adapter = self.make_adapter()
         detail = adapter._detail_snapshot.return_value
-        blocked = {**detail, "dialogs": ["票已售完"]}
-        adapter._detail_snapshot.side_effect = [blocked, blocked, detail]
-        button = Mock()
-        adapter._wait_buy_button = Mock(return_value=button)
-        adapter._resolve_after_buy_click = Mock(return_value=OrderResult("unknown"))
-        elapsed = [0.0]
-        def wait(seconds):
-            elapsed[0] += seconds
-        adapter.wait = Mock(side_effect=wait)
-        with patch("railwatch_prefill.time.monotonic", side_effect=lambda: elapsed[0]):
-            outcome = adapter.execute_armed(self.plan, self.journal, "dialog-cleared", BASE_CONFIG)
-        self.assertEqual(outcome.action, "handled")
-        self.assertEqual(adapter._detail_snapshot.call_count, 3)
-        self.assertGreater(elapsed[0], 0)
-        self.assertLess(elapsed[0], adapter.DIALOG_CLEAR_SECONDS)
-        adapter.wait.assert_called_once()
-        button.click.assert_called_once()
-        adapter._resolve_after_buy_click.assert_called_once()
-        stages = [event["stage"] for event in self.journal.run_events("dialog-cleared")]
-        self.assertIn("prefill_submit", stages)
-        self.assertNotIn("prefill_fallback", stages)
+        adapter._detail_snapshot.side_effect = [{**detail, "dialogs": ["票已售完"]}, detail]
+        adapter._wait_buy_button = Mock()
+        outcome = adapter.execute_armed(self.plan, self.journal, "dialog-cleared", BASE_CONFIG)
+        self.assertEqual((outcome.action, outcome.last_result.status), ("handled", "verification"))
+        adapter._ensure_candidate_tab.assert_not_called()
+        adapter._wait_buy_button.assert_not_called()
+        self.assertIsNone(self.journal.pending())
 
     def test_presale_prompt_retries_once_without_leaving_lock(self):
         adapter = self.make_adapter()
@@ -463,20 +480,20 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
                 adapter._wait_buy_button = Mock(side_effect=ready)
                 adapter._resolve_after_buy_click = Mock(return_value=OrderResult("unknown"))
                 outcome = adapter.execute_armed(self.plan, self.journal, "changed", BASE_CONFIG)
-                self.assertEqual(outcome.action, "fallback_to_query")
+                self.assertEqual((outcome.action, outcome.last_result.status), ("handled", "verification"))
                 self.assertIsNone(self.journal.pending())
                 button.click.assert_not_called()
                 event = self.journal.run_events("changed")[-1]
-                self.assertEqual(event["stage"], "prefill_fallback")
+                self.assertEqual(event["stage"], "prefill_handoff")
                 self.assertEqual(event["detail"], {"stage": stage, "train": "G8821", "seat": "二等座"})
                 self.assertNotIn("张三", json.dumps(event["detail"], ensure_ascii=False))
                 self.assertNotIn("李四", json.dumps(event["detail"], ensure_ascii=False))
 
-    def test_detail_read_errors_soft_fallback_before_intent(self):
+    def test_detail_read_errors_stop_before_intent(self):
         adapter = self.make_adapter()
         adapter._detail_snapshot.side_effect = WebDriverException("敏感页面文本")
         outcome = adapter.execute_armed(self.plan, self.journal, "read-error", BASE_CONFIG)
-        self.assertEqual(outcome.action, "fallback_to_query")
+        self.assertEqual(outcome.action, "handled")
         self.assertIsNone(self.journal.pending())
         self.assertEqual(self.journal.run_events("read-error")[-1]["detail"]["stage"], "detail_unavailable")
 
@@ -499,7 +516,7 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
                     results += [OrderResult("not_submitted", no_order=True, evidence={"not_on_sale": True})] * attempts
                 adapter._resolve_after_buy_click = Mock(side_effect=self.settled_results(results))
                 outcome = adapter.execute_armed(self.plan, self.journal, failure, BASE_CONFIG)
-                self.assertEqual(outcome.action, "fallback_to_query")
+                self.assertEqual(outcome.action, "handled" if failure == 'detail_unavailable' else "fallback_to_query")
                 self.assertEqual(outcome.sold_out_candidates, self.plan.candidates[:1])
                 self.assertIsNotNone(outcome.last_intent)
                 self.assertIsNotNone(outcome.last_result)
@@ -515,7 +532,7 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
         self.assertEqual(outcome.sold_out_candidates, self.plan.candidates)
         self.assertIsNone(self.journal.pending())
 
-    def test_rejected_click_reacquires_same_intent_before_single_resolution(self):
+    def test_rejected_click_is_settled_without_relocation(self):
         for exc_type in (StaleElementReferenceException, ElementClickInterceptedException, ElementNotInteractableException):
             with self.subTest(exc_type=exc_type):
                 adapter = self.make_adapter()
@@ -527,17 +544,16 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
                 run_id = "retry-" + exc_type.__name__
                 outcome = adapter.execute_armed(self.plan, self.journal, run_id, BASE_CONFIG)
                 first.click.assert_called_once()
-                second.click.assert_called_once()
-                adapter._resolve_after_buy_click.assert_called_once()
+                second.click.assert_not_called()
+                adapter._resolve_after_buy_click.assert_not_called()
                 events = [e for e in self.journal.run_events(run_id) if e["stage"].startswith("prefill_")]
-                self.assertEqual([e["stage"] for e in events], ["prefill_submit", "prefill_click_rejected", "prefill_submit"])
-                self.assertEqual({e["intent_id"] for e in events}, {outcome.last_intent.intent_id})
-                self.assertEqual(events[1]["detail"], {"kind": exc_type.__name__})
+                self.assertEqual([e["stage"] for e in events], ["prefill_submit", "prefill_click_rejected", "prefill_fallback"])
+                self.assertEqual(events[0]["intent_id"], outcome.last_intent.intent_id)
+                self.assertEqual(events[1]["detail"], {"kind": exc_type.__name__, "marker_sequence": str(events[0]["sequence"])})
                 self.assertNotIn("张三", str(adapter.log.call_args_list))
-                self.assertEqual(adapter._wait_buy_button.call_args.args[1], 0.3)
-                self.journal.dismiss(outcome.last_intent.intent_id)
+                self.assertIsNone(self.journal.pending())
 
-    def test_three_rejected_clicks_release_intent_and_fallback(self):
+    def test_rejected_click_releases_intent_and_falls_back(self):
         adapter = self.make_adapter()
         button = Mock()
         button.click.side_effect = StaleElementReferenceException()
@@ -549,8 +565,7 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
         self.assertTrue(outcome.last_result.no_order)
         self.assertTrue(outcome.last_result.evidence["click_rejected"])
         self.assertIsNone(self.journal.pending())
-        button.click.assert_has_calls([unittest.mock.call()] * 3)
-        self.assertEqual(button.click.call_count, 3)
+        button.click.assert_called_once()
         adapter._resolve_after_buy_click.assert_not_called()
 
     def test_ambiguous_click_errors_keep_pending_and_never_retry(self):
@@ -570,7 +585,9 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
                 button.click.assert_called_once()
                 result.assert_called_once_with(outcome.last_intent, submitted=True)
                 adapter._resolve_after_buy_click.assert_not_called()
-                self.journal.dismiss(outcome.last_intent.intent_id)
+                with self.assertRaises(ValueError):
+                    self.journal.dismiss(outcome.last_intent.intent_id, self.journal.pending()["order_revision"])
+                self.journal = OrderJournal(Path(self.temp.name) / (exc_type.__name__ + ".sqlite3"))
 
     def test_recheck_runs_after_presale_and_rejected_click_retries(self):
         for mode in ("presale", "click"):
@@ -587,7 +604,7 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
                 adapter._resolve_after_buy_click = Mock(side_effect=self.settled_results([
                     OrderResult("not_submitted", no_order=True, evidence={"not_on_sale": True})]))
                 outcome = adapter.execute_armed(self.plan, self.journal, mode, BASE_CONFIG)
-                self.assertEqual(outcome.action, "fallback_to_query")
+                self.assertEqual(outcome.action, "handled" if mode == "presale" else "fallback_to_query")
                 self.assertIsNone(self.journal.pending())
                 button.click.assert_called_once()
                 stage = self.journal.run_events(mode)[-1]["detail"]["stage"]
@@ -623,7 +640,7 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
         self.assertEqual(outcome.last_result.status, "unknown")
         self.assertIsNotNone(self.journal.pending())
 
-    def test_prefill_reconcile_error_leaves_dismissible_result(self):
+    def test_prefill_reconcile_error_keeps_unsettled_entry(self):
         adapter = self.make_adapter()
         adapter._wait_buy_button = Mock(return_value=Mock())
         adapter._resolve_after_buy_click = Mock(return_value=OrderResult("unknown", "官方提示余票不足"))
@@ -631,7 +648,7 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
             outcome = adapter.execute_armed(self.plan, self.journal, "reconcile", BASE_CONFIG)
         self.assertEqual(outcome.action, "handled")
         self.assertEqual(self.journal.pending()["result"]["status"], "unknown")
-        self.journal.dismiss(outcome.last_intent.intent_id)
+        self.assertFalse(self.journal.pending()["can_dismiss"])
 
     def test_prefill_deadline_after_unlock_blocks_intent_and_click(self):
         adapter = self.make_adapter()
@@ -649,17 +666,15 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
         button.click.assert_not_called()
         self.assertIsNone(self.journal.pending())
 
-    def test_cancelled_relocation_records_unknown_before_propagating(self):
+    def test_rejected_entry_does_not_start_relocation(self):
         adapter = self.make_adapter()
         button = Mock()
         button.click.side_effect = StaleElementReferenceException()
         adapter._wait_buy_button = Mock(side_effect=[button, TaskCancelled()])
-        with self.assertRaises(TaskCancelled):
-            adapter.execute_armed(self.plan, self.journal, "cancelled-click", BASE_CONFIG)
-        pending = self.journal.pending()
-        self.assertEqual(pending["result"]["status"], "unknown")
-        self.journal.dismiss(pending["intent"]["intent_id"])
+        outcome = adapter.execute_armed(self.plan, self.journal, "cancelled-click", BASE_CONFIG)
+        self.assertEqual(outcome.last_result.status, "not_submitted")
         self.assertIsNone(self.journal.pending())
+        adapter._wait_buy_button.assert_called_once()
         button.click.assert_called_once()
 
 
@@ -671,6 +686,7 @@ class PrefillPreparationRegressionTests(unittest.TestCase):
         driver.execute_script.return_value = rows
         adapter = PrefillAdapter(driver, wait=lambda _: None, now=lambda: NOW_1550,
                                  allow_fixture=fixture, query_init_url="file:///fixtures/query.html" if fixture else prefill.QUERY_INIT_URL)
+        adapter.execution_allowed = lambda: True
         adapter.check_browser_clock = Mock()
         detail = {"tabs": [{"index": 0}], "passengers_text": "张三"}
         adapter._detail_snapshot = Mock(return_value=detail)
@@ -918,27 +934,57 @@ class PrefillJournalRegressionTests(unittest.TestCase):
                 self.assertIsNotNone(self.journal.pending())
 
     def test_rejected_clicks_allow_explicit_no_order_results(self):
-        for stage, status in ((stage, status) for stage in ("prefill_click_rejected", "prefill_official_rejected")
-                              for status in ("sold_out", "not_submitted")):
+        for stage, kind, status, basis in (
+                ("prefill_click_rejected", "StaleElementReferenceException", "not_submitted", "refusedBeforeDispatch"),
+                ("prefill_official_rejected", "sold_out", "sold_out", "verifiedRejection"),
+                ("prefill_official_rejected", "not_on_sale", "not_submitted", "verifiedRejection")):
             with self.subTest(stage=stage, status=status):
-                self.journal.mark("r", "prefill_submit", self.intent.intent_id)
+                marker = self.journal.mark("r", "prefill_submit", self.intent.intent_id)
                 self.assertTrue(self.journal.submission_started(self.intent.intent_id))
-                self.journal.mark("r", stage, self.intent.intent_id)
+                self.journal.mark("r", stage, self.intent.intent_id, {"marker_sequence": str(marker), "kind": kind})
                 self.assertFalse(self.journal.submission_started(self.intent.intent_id))
                 result = self.journal.record(self.intent, OrderResult(status, no_order=True))
+                self.assertEqual(result.evidence["no_order_basis"], basis)
+                self.assertEqual(OrderJournal(self.journal.filename).run_events("r")[-2]["stage"], stage)
                 self.assertEqual(result.status, status)
                 self.assertIsNone(self.journal.pending())
                 self.intent = replace(self.intent, intent_id=self.intent.intent_id + "x")
                 self.journal.begin("r", self.intent, BASE_CONFIG)
 
-    def test_form_opened_hands_resume_ownership_to_regular_submit(self):
-        self.journal.mark("r", "prefill_submit", self.intent.intent_id)
+    def test_rejection_is_scoped_to_one_attempt_and_never_resolves_another(self):
+        key = self.intent.intent_id
+        marker = self.journal.mark("r", "prefill_submit", key)
+        for run, seq in (("another", marker), ("r", marker + 1), ("r", "")):
+            with self.subTest(run=run, seq=seq), self.assertRaises(RuntimeError):
+                self.journal.mark(run, "prefill_official_rejected", key,
+                                  {"kind": "sold_out", "marker_sequence": str(seq)})
+        self.journal.mark("r", "regular_submit", key)
+        self.journal.mark("r", "prefill_official_rejected", key,
+                          {"kind": "sold_out", "marker_sequence": str(marker)})
+        result = self.journal.record(self.intent, OrderResult("sold_out", no_order=True))
+        self.assertFalse(result.can_fallback)
+        self.assertEqual(result.status, "unknown")
+        restarted = OrderJournal(self.journal.filename)
+        self.assertTrue(restarted.submission_started(key))
+        self.assertFalse(restarted.pending()["can_dismiss"])
+
+    def test_equal_legacy_counts_cannot_settle_a_missing_marker_or_forged_pair(self):
+        key = self.intent.intent_id
+        self.journal.mark("r", "prefill_submit", key)
+        with self.journal.connection() as db:
+            self.journal._insert_event(db, "r", key, "prefill_click_rejected", {"kind": "StaleElementReferenceException"})
+        result = self.journal.record(self.intent, OrderResult("not_submitted", no_order=True))
+        self.assertEqual(result.status, "unknown")
+        self.assertFalse(OrderJournal(self.journal.filename).pending()["can_dismiss"])
+
+    def test_form_opened_hands_off_only_to_current_execution(self):
+        marker = self.journal.mark("r", "prefill_submit", self.intent.intent_id)
         self.assertTrue(self.journal.submission_started(self.intent.intent_id))
-        self.journal.mark("r", "prefill_form_opened", self.intent.intent_id)
+        self.journal.mark("r", "prefill_form_opened", self.intent.intent_id, {"marker_sequence": str(marker)})
         self.assertFalse(self.journal.submission_started(self.intent.intent_id))
-        self.assertTrue(self.journal.claim_resume("resume", self.intent.intent_id))
-        self.journal.mark("resume", "regular_submit", self.intent.intent_id)
-        self.journal.release_resume("resume", self.intent.intent_id)
+        with self.assertRaises(RuntimeError):
+            self.journal.mark("resume", "regular_submit", self.intent.intent_id)
+        self.journal.mark("r", "regular_submit", self.intent.intent_id)
         self.assertTrue(self.journal.submission_started(self.intent.intent_id))
         self.assertFalse(self.journal.claim_resume("resume", self.intent.intent_id))
 
@@ -951,7 +997,9 @@ class PrefillJournalRegressionTests(unittest.TestCase):
         self.journal.mark("r", "prefill_submit", self.intent.intent_id)
         with self.assertRaises(RuntimeError):
             self.journal.mark("r", "prefill_submit", self.intent.intent_id)
-        self.journal.mark("r", "prefill_click_rejected", self.intent.intent_id)
+        seq = self.journal.run_events("r")[-1]["sequence"]
+        self.journal.mark("r", "prefill_click_rejected", self.intent.intent_id,
+                          {"kind": "StaleElementReferenceException", "marker_sequence": str(seq)})
         self.journal.record(self.intent, OrderResult("not_submitted", no_order=True))
         with self.assertRaises(RuntimeError):
             self.journal.mark("r", "prefill_submit", self.intent.intent_id)
@@ -961,12 +1009,13 @@ class PrefillJournalRegressionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.journal.mark("r", "prefill_submit", self.intent.intent_id)
         self.journal.release_resume("other", self.intent.intent_id)
-        self.journal.mark("r", "regular_submit", self.intent.intent_id)
+        with self.assertRaises(RuntimeError):
+            self.journal.mark("r", "regular_submit", self.intent.intent_id)
         with self.assertRaises(RuntimeError):
             self.journal.mark("r", "prefill_submit", self.intent.intent_id)
 
     def test_alternate_intent_cannot_mark_prefill_submit(self):
-        self.journal.record(self.intent, OrderResult("not_submitted", no_order=True))
+        self.journal.record(self.intent, OrderResult("not_submitted", no_order=True, evidence={"precheck": "local"}))
         alternate = replace(self.intent, kind="alternate", intent_id="alternate")
         self.journal.begin("r", alternate, BASE_CONFIG)
         with self.assertRaises(RuntimeError):
@@ -976,10 +1025,13 @@ class PrefillJournalRegressionTests(unittest.TestCase):
 class PrefillTransitionRegressionTests(unittest.TestCase):
     setUp = PrefillJournalRegressionTests.setUp
     def page(self, snap):
-        self.journal.mark("r", "prefill_submit", self.intent.intent_id)
+        marker = self.journal.mark("r", "prefill_submit", self.intent.intent_id)
         driver = Mock()
         adapter = PrefillAdapter(driver, wait=lambda _: None)
         page = OrderPage(driver, mark=lambda stage, detail=None: self.journal.mark("r", stage, self.intent.intent_id, detail))
+        page.prefill_marker = str(marker)
+        page._regular_prompt_matches = Mock(return_value=True)
+        page.submission_allowed = lambda: True
         page.snapshot = Mock(return_value=snap)
         page.button = Mock(return_value=Mock())
         page.regular = Mock(return_value=OrderResult("verification"))
@@ -1039,7 +1091,7 @@ class PrefillTransitionRegressionTests(unittest.TestCase):
         cases = [
             ({"dialogs": ["票已售完"]}, "sold_out"),
             ({"dialogs": ["尚未起售"]}, "not_on_sale"),
-            ({"dialogs": ["票已售完", "票已售完"]}, "sold_out"),
+            ({"dialogs": ["票已售完", "票已售完"]}, None),
             ({"dialogs": ["票已售完", "请关闭窗口"]}, None),
             ({"dialogs": []}, None),
             ({"dialogs": ["票已售完，尚未起售"]}, None),
@@ -1054,20 +1106,23 @@ class PrefillTransitionRegressionTests(unittest.TestCase):
 
     def test_confirmation_precedes_form_and_confirms_matching_dialog_once(self):
         adapter, page = self.page({"confirmation": True, "formReady": True})
-        adapter.driver.execute_script.return_value = {
-            "text": "2026-11-21 G1次 北京南站 — 上海虹桥站 二等座 张三", "names": ["张三"],
-            "seats": ["二等座"], "ticket_types": ["成人票"]}
         confirm = page.button.return_value
-        def click(button, intent):
-            button.click()
-            return ConfirmationOutcome.DISPATCHED
-        page._click_regular_confirmation = Mock(side_effect=click)
+        adapter.driver.execute_script.side_effect = [
+            {"text": "2026-11-21 G1次 北京南站 — 上海虹桥站 二等座 张三", "names": ["张三"],
+             "seats": ["二等座"], "ticket_types": ["成人票"]}, True, True]
+        timeline = []
+        mark = page.mark
+        page.mark = lambda stage, detail=None: timeline.append(stage) or mark(stage, detail)
+        page.verify_account = lambda: timeline.append("account") or True
+        confirm.click.side_effect = lambda: timeline.append("click")
         adapter._resolve_after_buy_click(self.intent, page)
         page.regular.assert_not_called()
         confirm.click.assert_called_once()
         page._post_submit.assert_called_once_with(self.intent, True)
         stages = [e["stage"] for e in self.journal.run_events("r")]
         self.assertEqual(stages.count("regular_submit"), 1)
+        self.assertEqual(timeline, ["account", "regular_submit", "regular_confirm_attempt",
+                                    "click", "regular_confirm_dispatched"])
         self.assertNotIn("prefill_form_opened", stages)
 
     def test_mismatched_or_unreadable_confirmation_never_submits(self):
@@ -1099,7 +1154,9 @@ class PrefillTransitionRegressionTests(unittest.TestCase):
                 page.regular.assert_not_called()
                 self.assertNotIn("regular_submit", [e["stage"] for e in self.journal.run_events("r")])
                 self.journal.record(self.intent, result)
-                self.journal.dismiss(self.intent.intent_id)
+                with self.assertRaises(ValueError):
+                    self.journal.dismiss(self.intent.intent_id, self.journal.pending()["order_revision"])
+                self.journal = OrderJournal(Path(self.temp.name) / (self.intent.intent_id + ".sqlite3"))
                 self.intent = replace(self.intent, intent_id=self.intent.intent_id + "x")
                 self.journal.begin("r", self.intent, BASE_CONFIG)
 
@@ -1129,15 +1186,20 @@ class PrefillTransitionRegressionTests(unittest.TestCase):
         page._post_submit.assert_called_once_with(self.intent, False)
         self.assertTrue(self.journal.submission_started(self.intent.intent_id))
 
-    def test_official_rejection_settles_before_dismiss_even_if_close_fails(self):
-        adapter, page = self.page({"dialogs": ["票已售完"]})
-        def close(*args):
-            self.assertFalse(self.journal.submission_started(self.intent.intent_id))
-            raise WebDriverException("关闭失败")
-        adapter.driver.execute_script.side_effect = close
+    def test_official_rejection_needs_matching_detail_and_does_not_click_alert(self):
+        snap = {"dialogs": ["票已售完"]}
+        adapter, page = self.page(snap)
+        card = {"train_code": "G2", "from_station": "北京南", "to_station": "上海虹桥",
+                "seats": [{"seat": "二等座"}]}
+        adapter._detail_snapshot = Mock(return_value={**snap, "cards": [card], "passengers_text": "张三",
+            "tabs": [{"active": True, "from_station": "北京南", "to_station": "上海虹桥", "info": "11月21日"}]})
+        self.assertEqual(adapter._resolve_after_buy_click(self.intent, page).status, "verification")
+        self.assertTrue(self.journal.submission_started(self.intent.intent_id))
+        card["train_code"] = self.intent.train_code
+        adapter._detail_snapshot.side_effect = [adapter._detail_snapshot.return_value, {"dialogs": []}]
         result = adapter._resolve_after_buy_click(self.intent, page)
         self.assertEqual(self.journal.record(self.intent, result).status, "sold_out")
-        adapter.driver.execute_script.assert_called_once_with(prefill.DISMISS_PREFILL_ALERT_JS)
+        adapter.driver.execute_script.assert_not_called()
         self.assertIsNone(self.journal.pending())
 
 
@@ -1160,6 +1222,7 @@ class BridgePrefillWorkerIntegrationTests(unittest.TestCase):
             bridge._ensure_driver = Mock(return_value=bridge.driver)
             bridge._start_monitor_heartbeat = Mock()
             bridge._make_param_filler = Mock(return_value=Mock(return_value=True))
+            bridge._existing_trip_blocks = Mock(return_value=False)
             bridge._prepare_query_page = Mock(return_value=True)
             bridge._send_keep_alive = Mock(return_value="ok")
             bridge._valid_dates = Mock(return_value=["2026-11-21"])
@@ -1208,6 +1271,7 @@ class BridgePrefillWorkerIntegrationTests(unittest.TestCase):
             bridge._ensure_driver = Mock(return_value=bridge.driver)
             bridge._start_monitor_heartbeat = Mock()
             bridge._make_param_filler = Mock(return_value=Mock(return_value=True))
+            bridge._existing_trip_blocks = Mock(return_value=False)
             bridge._prepare_query_page = Mock(return_value=True)
             bridge._send_keep_alive = Mock(return_value="ok")
             bridge._valid_dates = Mock(return_value=["2026-11-21"])
@@ -1249,6 +1313,7 @@ class BridgePrefillWorkerIntegrationTests(unittest.TestCase):
             bridge._ensure_driver = Mock(return_value=bridge.driver)
             bridge._start_monitor_heartbeat = Mock()
             bridge._make_param_filler = Mock(return_value=Mock(return_value=True))
+            bridge._existing_trip_blocks = Mock(return_value=False)
             bridge._prepare_query_page = Mock(return_value=True)
             bridge._send_keep_alive = Mock(return_value="ok")
             bridge._valid_dates = Mock(return_value=["2026-11-21"])
@@ -1309,6 +1374,7 @@ class BridgePrefillSafetyRegressionTests(unittest.TestCase):
         bridge._valid_dates = Mock(return_value=["2026-11-21"])
         bridge._wait_for_target_time = Mock(return_value=True)
         bridge._notify_async = Mock()
+        bridge._existing_trip_blocks = Mock(return_value=False)
         return bridge, task
 
     def test_immediate_automation_requires_a_current_login_probe(self):
@@ -1420,7 +1486,8 @@ class BridgePrefillSafetyRegressionTests(unittest.TestCase):
              patch("railwatch_bridge.OrderPage", return_value=page):
             bridge._resume_order_worker(task, bridge.order_journal.pending())
         page.regular.assert_not_called()
-        page.reconcile.assert_called_once_with(intent, known_id="", navigate=True, allow_empty=False)
+        page.result.assert_called_once_with(intent, submitted=True, known_id="")
+        page.reconcile.assert_not_called()
         self.assertIsNotNone(bridge.order_journal.pending())
 
 

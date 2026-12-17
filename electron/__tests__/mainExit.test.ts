@@ -426,13 +426,34 @@ function expectPreparation(purpose: "install" | "quit") {
   const requests = harness.request.mock.calls.filter(([name]) => name === "prepareShutdown");
   expect(requests).toHaveLength(1);
   const [, payload, options] = requests[0];
-  expect(payload).toEqual({ purpose, timeoutMs: options.timeoutMs });
+  expect(payload).toEqual({ purpose, timeoutMs: options.timeoutMs,
+    ...(purpose === "install" && process.platform === "win32" ? { updateMode: "nsis-updated" } : {}),
+    ...(purpose === "install" && process.platform === "darwin" ? { updateMode: "squirrel-mac" } : {}),
+  });
   expect(options.timeoutMs).toBeGreaterThan(0);
   expect(options.timeoutMs).toBeLessThanOrEqual(purpose === "install" ? 10000 : 45000);
   expect(options.onRequest).toBeTypeOf("function");
 }
 const stage = (revision: number, train_code = "G1") =>
   harness.ipcListeners.get("railwatch:stage-draft")!(sender(), { revision, config: { train_code } });
+
+test("review requires the displayed intent and revision and cannot carry any transaction parameters", async () => {
+  harness.ready!();
+  await turn();
+  harness.request.mockClear();
+  const target = { intent_id: "one", order_revision: "9007199254740993-hash" };
+  harness.request.mockImplementation(async command => command === "orderDetail"
+    ? { summary: { ...target, can_dismiss: false, recovery_required: true } } : {});
+  for (const invalid of [{}, { ...target, intent_id: " " }, { ...target, order_revision: "old" },
+    { ...target, confirmed: true }, { ...target, alternate_deadline: "开车前1小时" }]) {
+    await expect(invoke("continueOrder", invalid)).rejects.toThrow("请刷新");
+  }
+  await expect(invoke("dismissOrder", target)).rejects.toThrow("请刷新");
+  expect(harness.confirmDialog).not.toHaveBeenCalled();
+  expect(harness.request.mock.calls.every(([name]) => name === "orderDetail")).toBe(true);
+  await invoke("continueOrder", target);
+  expect(harness.request.mock.calls.at(-1)?.slice(0, 2)).toEqual(["continueOrder", target]);
+});
 
 test("tray stop revokes a pending summary without dismissing a rehearsal prompt", async () => {
   harness.request.mockResolvedValue({ close_to_tray: true });
@@ -716,6 +737,15 @@ test("asynchronous install failure restores admission without stopping or quitti
   expect(harness.stop).not.toHaveBeenCalled();
   expect(harness.quit).not.toHaveBeenCalled();
   await expect(harness.ipcHandlers.get("railwatch:command")!(event, "getRuntimeInfo")).resolves.toBeTruthy();
+});
+
+test.each(["darwin", "win32", "linux"])("only the native updater can request a preserving exit on %s", async platform => {
+  vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
+  harness.ready!();
+  harness.request.mockResolvedValueOnce({ ready: false, reason: "未完成订单" });
+  expect((await installUpdate()).ok).toBe(false);
+  expectPreparation("install");
+  expect(harness.installUpdate).not.toHaveBeenCalled();
 });
 
 test("an active task or unresolved order prevents installer launch", async () => {

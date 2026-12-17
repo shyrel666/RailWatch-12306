@@ -79,7 +79,7 @@ class AlternateOptionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 journal.record(replace(self.intent, new_train_windows=()), OrderResult("unknown"))
 
-    def test_deadline_reselection_retains_identity_and_rejects_after_submission(self):
+    def test_deadline_reselection_is_rejected_before_and_after_submission(self):
         with tempfile.TemporaryDirectory() as directory:
             journal = OrderJournal(directory + "/orders.sqlite3")
             journal.begin("run", self.intent, {})
@@ -87,11 +87,15 @@ class AlternateOptionTests(unittest.TestCase):
                 "deadline_reselection": True, "success_rate": 40, "form_signature": "old"}))
             with self.assertRaises(ValueError):
                 journal.revise_alternate_deadline(self.intent.intent_id, "开车前3天")
-            journal.revise_alternate_deadline(self.intent.intent_id, "开车前20分钟")
+            with self.assertRaises(ValueError):
+                journal.revise_alternate_deadline(self.intent.intent_id, "开车前20分钟")
             saved = OrderIntent.from_dict(journal.pending()["intent"])
-            self.assertEqual(saved, replace(self.intent, deadline="开车前20分钟"))
-            self.assertIsNone(journal.pending()["result"]["review"]["success_rate"])
-            journal.mark("run", "alternate_submit", saved.intent_id)
+            self.assertEqual(saved, self.intent)
+            self.assertEqual(journal.pending()["result"]["review"]["form_signature"], "old")
+            other = OrderJournal(directory + "/submitted.sqlite3")
+            other.begin("run", saved, {})
+            other.mark("run", "alternate_submit", saved.intent_id)
+            journal = other
             with self.assertRaises(ValueError):
                 journal.revise_alternate_deadline(saved.intent_id, "开车前20分钟")
 
@@ -177,6 +181,7 @@ class AlternateConfirmationTests(unittest.TestCase):
         self.intent = OrderIntent("alternate", "G101", "2026-10-10", "北京", "上海", "二等座", ("张三",), "开车前1小时")
         self.marks = []
         self.page = OrderPage(Mock(), wait=lambda _: None, mark=lambda stage, detail=None: self.marks.append(stage))
+        self.page.submission_allowed = lambda: True
         # The submitted waitlist form with a dialog listed, before any order card exists.
         self.page.snapshot = Mock(return_value={"dialogs": ["提示"], "formReady": True})
         self.dialog = OrderResult("verification", "存在未识别的订单提示")
@@ -186,28 +191,28 @@ class AlternateConfirmationTests(unittest.TestCase):
         self.page.alternate_confirmation = Mock(side_effect=buttons)
         return self.page.wait_result(self.intent, confirm_alternate=True)
 
-    def test_a_click_refused_before_dispatch_is_released_and_retried(self):
+    def test_a_click_refused_before_dispatch_is_recorded_without_retry(self):
         refused, accepted = Mock(), Mock()
         refused.click.side_effect = ElementClickInterceptedException("covered by a loading mask")
-        result = self.wait([self.dialog, self.dialog, OrderResult("pending_payment", order_id="E1")], [refused, accepted])
-        self.assertEqual(result.status, "pending_payment")
-        accepted.click.assert_called_once()
-        self.assertEqual(self.marks, ["alternate_confirm_attempt", "alternate_confirm_rejected", "alternate_confirm_attempt"])
+        result = self.wait([self.dialog], [refused, refused, accepted])
+        self.assertEqual(result.status, "verification")
+        refused.click.assert_called_once()
+        accepted.click.assert_not_called()
+        self.assertEqual(self.marks, ["alternate_confirm_attempt", "alternate_confirm_rejected"])
 
-    def test_a_listed_dialog_that_is_not_yet_clickable_gets_a_short_grace(self):
-        button = Mock()
-        result = self.wait([self.dialog] * 3 + [OrderResult("pending_payment", order_id="E1")], [None, None, button])
-        self.assertEqual(result.status, "pending_payment")
-        button.click.assert_called_once()
+    def test_a_replaced_button_is_not_clicked(self):
+        button, replacement = Mock(), Mock()
+        result = self.wait([self.dialog], [button, replacement])
+        self.assertEqual(result.status, "verification")
+        button.click.assert_not_called()
+        replacement.click.assert_not_called()
         self.assertEqual(self.marks, ["alternate_confirm_attempt"])
 
-    def test_the_grace_is_bounded_and_a_real_verification_returns_at_once(self):
-        self.page.ALTERNATE_CONFIRMATION_GRACE = 0.05
-        self.page.wait = time.sleep
+    def test_an_unknown_dialog_or_real_verification_returns_at_once(self):
         self.page._result_with_alternate_details = Mock(return_value=self.dialog)
         self.page.alternate_confirmation = Mock(return_value=None)
         self.assertEqual(self.page.wait_result(self.intent, confirm_alternate=True), self.dialog)
-        self.assertGreater(self.page.alternate_confirmation.call_count, 1)
+        self.page.alternate_confirmation.assert_called_once()
         for snap in ({"dialogs": ["请完成滑块验证"], "formReady": True, "verification": True},
                      # An order card means details are being read; retrying would click them again.
                      {"dialogs": ["提示"], "formReady": True, "orders": [{"order_id": "E1"}]}):

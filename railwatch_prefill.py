@@ -54,17 +54,13 @@ PREFILL_ORDER_URL = "https://kyfw.12306.cn/otn/view/prefill_order.html"
 FALLBACK_MESSAGES = {
     "unlock_timeout": "预填购票按钮未在限定时间内显示，已回退常规余票查询。",
     "countdown_behind": "官方预填页倒计时仍明显早于起售时刻，未等待解锁，已回退常规余票查询。",
-    "detail_unavailable": "官方预填详情页暂不可用，已回退常规余票查询。",
-    "dialog_open": "官方预填详情页仍有弹窗未关闭，已回退常规余票查询。",
-    "trip_changed": "官方预填行程日期或区间已变化，已回退常规余票查询。",
-    "passengers_changed": "官方预填乘车人信息缺失或已变化，已回退常规余票查询。",
     "click_rejected": "预填购票点击未送达官方页面，已回退常规余票查询。",
     "not_on_sale": "官方仍提示未到起售时间，已回退常规余票查询。",
 }
 
 
 class PrefillFallback(Exception):
-    """Raised during preparation when pre-fill must safely fall open to query mode."""
+    """Preparation stopped. The bridge hands unsafe conditions to the user."""
 
     def __init__(self, reason: str, *, stage: str = "prepare", query_result: Optional[dict] = None):
         super().__init__(reason)
@@ -81,6 +77,7 @@ class PrefillCandidate:
     to_station: str
     seat: str
     sale_label: str = ""
+    trip_times: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -221,15 +218,17 @@ def month_day_matches(info_text: str, iso_date: str) -> bool:
 
 def explicit_rejection(snap: dict) -> Optional[str]:
     """Accept only one unambiguous entry rejection with no order evidence."""
-    dialogs = set(snap.get("dialogs", []))
+    dialogs = snap.get("dialogs", [])
     if len(dialogs) != 1 or any(snap.get(field) for field in
                                ("orders", "processing", "confirmation", "formReady", "verification", "quietCar")):
         return None
     text = next(iter(dialogs))
+    if text in ("提示 很抱歉，当日该车次票已售完 确定", "提示 未到起售时间 确定"):
+        return "sold_out" if "售完" in text else "not_on_sale"
     if re.search(r"登录|核验|验证|滑块|频繁|操作过快|稍后再试|订单|提交|支付|排队", text):
         return None
-    sold_out = bool(re.search(r"余票不足|车票已售罄|没有足够的余票|席位已售完|票已售完|已售完|已售罄|无余票", text))
-    not_on_sale = bool(re.search(r"未到?起售时间|尚未起售", text))
+    sold_out = bool(re.fullmatch(r"余票不足|车票已售罄|没有足够的余票|席位已售完|票已售完|已售完|已售罄|无余票", text))
+    not_on_sale = bool(re.fullmatch(r"未到?起售时间|尚未起售", text))
     if sold_out == not_on_sale:
         return None
     return "sold_out" if sold_out else "not_on_sale"
@@ -254,6 +253,7 @@ const items = [...document.querySelectorAll('#trainList > .ticket-result-item')]
     train_code: txt(item.querySelector('.ticket-number-num')).toUpperCase(),
     from_station: cleanStation(times[0]?.querySelector('.ticket-time-info')),
     to_station: cleanStation(times[1]?.querySelector('.ticket-time-info')),
+    times: times.map(t => txt(t.querySelector(".ticket-time-num"))),
     sale_label: txt(saleNode),
     seats: seatRows.map(row => {
       const btn = row.querySelector('.ticket-btn > a.btn.btn-hollow.btn-sm');
@@ -371,6 +371,7 @@ const cards = [...document.querySelectorAll('.ticket-result-bd > .ticket-result-
     train_code: txt(item.querySelector('.ticket-number-num')).toUpperCase(),
     from_station: cleanStation(times[0]?.querySelector('.ticket-time-info')),
     to_station: cleanStation(times[1]?.querySelector('.ticket-time-info')),
+    times: times.map(t => txt(t.querySelector(".ticket-time-num"))),
     sale_label: txt(saleNode),
     seats: seatRows.map(row => {
       const btn = row.querySelector('a.buy-ticket-button');
@@ -471,31 +472,6 @@ return {
 };
 """
 
-DISMISS_PREFILL_ALERT_JS = CONFIRM_DIALOG_HELPER_JS + r"""
-if (rwQrConfirm() || rwPrefillConfirmModal()) return false;
-const dialogs = rwInnerDialogs();
-if (dialogs.some(d => /购票信息确认|提交订单/.test(rwTxt(d)))) return false;
-for (const dialog of dialogs) {
-  const text = rwTxt(dialog);
-  if (/登录|核验|验证|滑块|支付|排队|订单/.test(text)) continue;
-  if (!/余票不足|车票已售罄|没有足够的余票|席位已售完|票已售完|已售完|已售罄|无余票|未到?起售时间|尚未起售/.test(text)) continue;
-  const controls = [...dialog.querySelectorAll(
-    '.modal-ft a.ok,.modal-ft a.btn-primary,a.ok,a.btn-primary,button,.layui-layer-btn0,.modal-close,a.close'
-  )].filter(el => {
-    if (!rwActionReady(el)) return false;
-    const label = rwTxt(el);
-    if (el.matches('.modal-close,a.close') && !label) return true;
-    return /^(确定|确认|我知道了|知道了|关闭|返回)$/.test(label);
-  });
-  if (controls.length) {
-    controls[0].click();
-    return true;
-  }
-}
-return false;
-"""
-
-
 class PrefillAdapter:
     """Orchestrates official 12306 pre-fill preparation, readback, and timed submission."""
 
@@ -503,7 +479,6 @@ class PrefillAdapter:
     TRANSITION_POLL_SECONDS = 0.04
     TRANSITION_TIMEOUT_SECONDS = 10.0
     DIALOG_CLEAR_SECONDS = 0.3
-    BUY_CLICK_ATTEMPTS = 3
     # Time kept before the sale for the fallback to navigate and refill the query page.
     PREPARE_RESERVE_SECONDS = 30.0
 
@@ -525,9 +500,20 @@ class PrefillAdapter:
         self.log = log or (lambda message: None)
         self.now = now
         self.allow_fixture = allow_fixture
+        self.execution_allowed = lambda: self.allow_fixture and urlparse(str(self.driver.current_url)).scheme == "file"
+        self.verify_account = None
         self.query_init_url = query_init_url
         self.prefill_order_url = prefill_order_url
         self._prepare_deadline: Optional[float] = None
+
+    def _preparation_allowed(self):
+        return (not self.stop() and self.execution_allowed()
+                and (self.verify_account is None or self.verify_account()) and not self.stop())
+
+    def _prepare_click(self, button):
+        if not self._preparation_allowed():
+            raise PrefillFallback("原执行授权已失效，请人工核实", stage="authorization")
+        button.click()
 
     def _trusted_url(self, url: str, expected_path: Optional[str] = None) -> bool:
         parsed = urlparse(str(url or ""))
@@ -624,7 +610,7 @@ class PrefillAdapter:
             tab_el = self.driver.execute_script(CLICK_TAB_AT_INDEX_JS, index)
             if tab_el is None:
                 raise PrefillFallback("官方预填详情页行程标签不可点击", stage="detail_tab")
-            tab_el.click()
+            self._prepare_click(tab_el)
 
         def settled():
             current = self._detail_snapshot()
@@ -667,6 +653,7 @@ class PrefillAdapter:
                                 to_station=card["to_station"],
                                 seat=seat_info["seat"],
                                 sale_label=sale_label,
+                                trip_times=tuple(card.get("times", [])),
                             )
                         )
         return passengers_text, collected
@@ -749,7 +736,7 @@ class PrefillAdapter:
             edit_btn = order_page.button(("#edit-button",))
             if edit_btn is None:
                 raise PrefillFallback("预填详情页编辑按钮不可用", stage="editor_load")
-            edit_btn.click()
+            self._prepare_click(edit_btn)
             editor = self._wait_editor_ready(6.0)
             if not editor:
                 raise PrefillFallback("预填编辑页未就绪", stage="editor_load")
@@ -757,7 +744,7 @@ class PrefillAdapter:
             confirm = order_page.button((PREFILL_EDITOR_CONFIRM_SELECTOR,))
             if confirm is None:
                 raise PrefillFallback("预填编辑页确定按钮不可用", stage="editor_confirm")
-            confirm.click()
+            self._prepare_click(confirm)
             return self._verify_and_arm_detail(travel_date, ranked, passengers, target_timestamp)
         except (TaskCancelled, PrefillFallback):
             raise
@@ -829,10 +816,15 @@ class PrefillAdapter:
         if not passengers_span_matches(initial.get("passengers_text", ""), passengers):
             raise PrefillFallback("预填详情页乘车人回读与目标名单不一致", stage="detail_readback")
         _, saved = self._collect_saved_detail(travel_date, target_timestamp)
-        saved_keys = {(c.train_code, c.date, c.from_station, c.to_station, c.seat) for c in saved}
+        # Freeze the unique station pair and departure/arrival times from
+        # the verified detail now. A later page cannot supply its own template.
+        frozen = []
         for cand in expected_candidates:
-            if (cand.train_code, cand.date, cand.from_station, cand.to_station, cand.seat) not in saved_keys:
-                raise PrefillFallback(f"预填详情页回读缺少候选：{cand.train_code} {cand.seat}", stage="detail_readback")
+            matches = [item for item in saved if (item.train_code, item.date, item.from_station, item.to_station, item.seat)
+                       == (cand.train_code, cand.date, cand.from_station, cand.to_station, cand.seat)]
+            if len(matches) != 1 or (cand.trip_times and cand.trip_times != matches[0].trip_times):
+                raise PrefillFallback(f"预填详情页候选不唯一或发生变化：{cand.train_code} {cand.seat}", stage="detail_readback")
+            frozen.append(matches[0])
 
         first = expected_candidates[0]
         latest = self._detail_snapshot()
@@ -849,7 +841,7 @@ class PrefillAdapter:
             raise PrefillFallback("预填详情页未找到首选候选对应的行程标签", stage="detail_tab")
         armed_snap = self._activate_detail_tab(first_tab["index"], first.from_station, first.to_station)
         if armed_snap.get("dialogs"):
-            raise PrefillFallback("官方预填详情页有弹窗未关闭，已回退常规查询", stage="detail_dialog")
+            raise PrefillFallback("官方预填详情页有弹窗未关闭，请人工核实", stage="detail_dialog")
         if not armed_snap.get("unonsale_visible"):
             raise PrefillFallback("官方预填页未显示起售倒计时，已回退常规查询", stage="detail_countdown")
         self._check_countdown_tolerance(
@@ -860,7 +852,7 @@ class PrefillAdapter:
         return ArmedPrefillPlan(
             date=travel_date,
             passengers=passengers,
-            candidates=tuple(expected_candidates),
+            candidates=tuple(frozen),
             target_timestamp=target_timestamp,
         )
 
@@ -948,7 +940,7 @@ class PrefillAdapter:
         if query_btn is None:
             raise PrefillFallback("查询页查询按钮不可用，无法刷新预填横幅", stage="query_prepare")
         if self.allow_fixture and str(self.driver.current_url or "").startswith("file:"):
-            query_btn.click()
+            self._prepare_click(query_btn)
         else:
             executor = QueryExecutor(self.driver, self.stop, self.wait)
             q_res = executor.execute(lambda: (query_btn.click() or True), min(15.0, float(config.get("query_timeout", 15))))
@@ -971,7 +963,7 @@ class PrefillAdapter:
         entry_btn = self._poll(lambda: order_page.button((f"#{PREFILL_ENTRY_LINK_ID}",)), 5.0, interval=0.05)
         if entry_btn is None:
             raise PrefillFallback("当前余票页未显示官方购票信息预填入口", stage="entry_unavailable")
-        entry_btn.click()
+        self._prepare_click(entry_btn)
 
         # With an earlier browser prefill, “去填写” can open the editor first.
         # Follow its official add-train control to the selection page.
@@ -985,7 +977,7 @@ class PrefillAdapter:
             add_train = order_page.button(("a.btn-addpassenger.list-add",))
             if add_train is None:
                 raise PrefillFallback("官方预填编辑页的添加车次入口不可用", stage="remaining_load")
-            add_train.click()
+            self._prepare_click(add_train)
 
         rem_snap = self._wait_remaining_ready(10.0)
         if not rem_snap:
@@ -1024,7 +1016,7 @@ class PrefillAdapter:
             btn = info.get("button")
             if btn is None:
                 raise PrefillFallback(f"预填选车按钮不可操作：{cand.train_code} {cand.seat}", stage="remaining_select")
-            btn.click()
+            self._prepare_click(btn)
             activated = self._poll(
                 lambda c=cand: (
                     res := self.driver.execute_script(
@@ -1042,7 +1034,7 @@ class PrefillAdapter:
         save_btn = order_page.button((f"#{PREFILL_SAVE_BTN_ID}",)) if save_ready else None
         if save_btn is None:
             raise PrefillFallback("预填选车页提交按钮未激活", stage="remaining_save")
-        save_btn.click()
+        self._prepare_click(save_btn)
 
         editor = self._wait_editor_ready(10.0)
         if not editor:
@@ -1064,7 +1056,7 @@ class PrefillAdapter:
         self._check_prepare_budget()
         editor = self._editor_snapshot()
         self._verify_no_editor_conflict(editor, passengers)
-        if not order_page.prepare_people(probe_intent):
+        if not self._preparation_allowed() or not order_page.prepare_people(probe_intent):
             raise PrefillFallback(f"预填编辑页乘车人勾选未通过：{order_page._people_error}", stage="passenger_select")
 
         def editor_selected_synced():
@@ -1079,7 +1071,7 @@ class PrefillAdapter:
         confirm_btn = order_page.button((PREFILL_EDITOR_CONFIRM_SELECTOR,))
         if confirm_btn is None:
             raise PrefillFallback("预填编辑页确定按钮不可点击", stage="editor_confirm")
-        confirm_btn.click()
+        self._prepare_click(confirm_btn)
 
         armed = self._verify_and_arm_detail(travel_date, selected_plan, passengers, target_timestamp)
         self.log(f"官方购票信息预填已完成核对（共 {len(armed.candidates)} 个候选），已驻留详情页待命。")
@@ -1148,6 +1140,8 @@ class PrefillAdapter:
         """Load, select and recheck the detail page before claiming an intent."""
         try:
             detail = self._detail_snapshot()
+            if detail.get("dialogs"):
+                return None, "dialog_open"
             if not detail.get("tabs"):
                 self.driver.get(self.prefill_order_url)
                 detail = self._wait_detail_tabs(3.0) or {}
@@ -1159,18 +1153,20 @@ class PrefillAdapter:
             if button is None:
                 return None, "unlock_timeout"
 
-            def clear_dialogs():
-                snap = self._detail_snapshot()
-                return snap if snap and not snap.get("dialogs") else None
-
-            checked = self._poll(clear_dialogs, self.DIALOG_CLEAR_SECONDS)
-            if not checked:
+            checked = self._detail_snapshot()
+            if not checked or checked.get("dialogs"):
                 return None, "dialog_open"
             active = [tab for tab in checked.get("tabs", []) if tab.get("active")]
             if (len(active) != 1 or active[0].get("from_station") != cand.from_station
                     or active[0].get("to_station") != cand.to_station
                     or not month_day_matches(active[0].get("info", ""), cand.date)):
                 return None, "trip_changed"
+            if cand.trip_times:
+                times = [tuple(card.get("times", [])) for card in checked.get("cards", [])
+                         if (card.get("train_code"), card.get("from_station"), card.get("to_station")) ==
+                            (cand.train_code, cand.from_station, cand.to_station)]
+                if times != [cand.trip_times]:
+                    return None, "trip_changed"
             if not passengers_span_matches(checked.get("passengers_text", ""), plan.passengers):
                 return None, "passengers_changed"
             return button, ""
@@ -1181,26 +1177,45 @@ class PrefillAdapter:
 
     def _deliver_buy_click(self, button, plan: ArmedPrefillPlan, cand: PrefillCandidate, order_page: OrderPage,
                            unlock_wait_ms: Optional[float] = None) -> bool:
-        """Retry only input rejected by WebDriver before dispatch."""
+        """Mark this exact entry once. Ambiguous delivery is never retried."""
         detail = {"train": cand.train_code, "seat": cand.seat}
         if unlock_wait_ms is not None:
             # Review evidence only; it rides on the marker this click already writes.
             detail["unlock_wait_ms"] = unlock_wait_ms
-        for attempt in range(self.BUY_CLICK_ATTEMPTS):
+        if order_page.action_stopped():
+            return False
+        def exact_card():
+            cards = self._detail_snapshot().get("cards", [])
+            return [c for c in cards if c.get("train_code") == cand.train_code and c.get("from_station") == cand.from_station
+                    and c.get("to_station") == cand.to_station and len([s for s in c["seats"]
+                    if s["seat"] == cand.seat and s["buy_ready"]]) == 1]
+        cards = exact_card()
+        if len(cards) != 1:
+            raise ValueError("预填车次席别不唯一")
+        if cand.trip_times != tuple(cards[0].get("times", [])):
+            raise ValueError("预填车次时刻已变化")
+        order_page.trip_times = cand.trip_times
+        if order_page.dispatch_stopped():
+            return False
+        marker = str(order_page.mark("prefill_submit", detail))
+        order_page.prefill_marker = marker
+        if order_page.action_stopped():
+            order_page.mark("dispatch_stopped", {"stage": "prefill_submit", "marker_sequence": marker})
+            return False
+        checked = self._detail_snapshot()
+        active = [tab for tab in checked.get("tabs", []) if tab.get("active")]
+        if (cards != exact_card() or checked.get("dialogs") or len(active) != 1 or active[0].get("from_station") != cand.from_station
+                or active[0].get("to_station") != cand.to_station or not month_day_matches(active[0].get("info", ""), cand.date)
+                or not passengers_span_matches(checked.get("passengers_text", ""), plan.passengers)):
+            raise ValueError("预填信息已变化")
+        try:
             if order_page.action_stopped():
                 return False
-            try:
-                order_page.mark("prefill_submit", detail)
-                if order_page.action_stopped():
-                    return False
-                button.click()
-                return True
-            except (StaleElementReferenceException, ElementClickInterceptedException, ElementNotInteractableException) as exc:
-                order_page.mark("prefill_click_rejected", {"kind": type(exc).__name__})
-            button, _ = self._prepare_candidate_button(plan, cand, 0.3)
-            if button is None:
-                return False
-        return False
+            button.click()
+            return True
+        except (StaleElementReferenceException, ElementClickInterceptedException, ElementNotInteractableException) as exc:
+            order_page.mark("prefill_click_rejected", {"kind": type(exc).__name__, "marker_sequence": marker})
+            return False
 
     def _confirmation_matches(self, intent: OrderIntent) -> bool:
         self._last_confirmation_no_seat_pref = False
@@ -1224,6 +1239,20 @@ class PrefillAdapter:
                 str(t).strip() in ("成人", "成人票") for t in ticket_types)
         except Exception:
             return False
+
+    def _rejection_matches(self, intent, snap):
+        # _detail_snapshot enforces the prefill detail URL. The rejected
+        # candidate must still be unique in this tab at the time of receipt.
+        detail = self._detail_snapshot()
+        active = [tab for tab in detail.get("tabs", []) if tab.get("active")]
+        matches = [seat for card in detail.get("cards", [])
+                   if card.get("train_code") == intent.train_code
+                   and card.get("from_station") == intent.from_station and card.get("to_station") == intent.to_station
+                   for seat in card.get("seats", []) if seat.get("seat") == intent.seat]
+        return (detail.get("dialogs") == snap.get("dialogs") and len(active) == len(matches) == 1
+                and active[0].get("from_station") == intent.from_station and active[0].get("to_station") == intent.to_station
+                and month_day_matches(active[0].get("info", ""), intent.date)
+                and passengers_span_matches(detail.get("passengers_text", ""), intent.passengers))
 
     def _resolve_after_buy_click(
         self,
@@ -1249,9 +1278,8 @@ class PrefillAdapter:
                 if snap.get("confirmation"):
                     confirm = order_page.confirmation_button()
                     if confirm is not None:
-                        if not self._confirmation_matches(intent):
+                        if not self._confirmation_matches(intent) or not order_page._regular_prompt_matches(confirm, intent):
                             return OrderResult("verification", "官方确认弹窗与本次订单不一致或无法核对，尚未确认提交，请在官方页面核对")
-                        order_page.mark("regular_submit")
                         if order_page.action_stopped():
                             return order_page._stopped_result(True)
                         if seat_preference != "无偏好":
@@ -1273,22 +1301,26 @@ class PrefillAdapter:
                                 )
                         if self.stop():
                             return OrderResult("unknown", "确认提交前任务已停止，请核对官方订单")
-                        outcome = order_page._click_regular_confirmation(confirm, intent)
+                        outcome = order_page._click_regular_confirmation(confirm, intent, direct_prefill=True)
                         if isinstance(outcome, OrderResult):
                             return outcome
                         return order_page._post_submit(intent, outcome is ConfirmationOutcome.DISPATCHED)
                 elif snap.get("formReady"):
-                    order_page.mark("prefill_form_opened")
+                    order_page.mark("prefill_form_opened", {"marker_sequence": order_page.prefill_marker})
                     return order_page.regular(
                         None, intent, seat_preference=seat_preference, preference_handler=preference_handler)
                 else:
                     rejection = explicit_rejection(snap)
                     if rejection:
-                        order_page.mark("prefill_official_rejected", {"kind": rejection})
-                        try:
-                            self.driver.execute_script(DISMISS_PREFILL_ALERT_JS)
-                        except Exception:
-                            pass
+                        if not order_page.prefill_marker or not self._rejection_matches(intent, snap):
+                            return OrderResult("verification", "官网提示与本次预填尝试无法唯一对应，请人工核实")
+                        order_page.mark("prefill_official_rejected", {"kind": rejection, "marker_sequence": order_page.prefill_marker})
+                        # A rejection is evidence, never permission to close a modal.
+                        def cleared():
+                            latest = self._detail_snapshot()
+                            return latest and not latest.get("dialogs")
+                        if not self._poll(cleared, self.DIALOG_CLEAR_SECONDS):
+                            return OrderResult("verification", "请人工处理官网拒绝提示，未继续下一候选")
                         if rejection == "not_on_sale":
                             return OrderResult("not_submitted", "官方提示未到起售时间", no_order=True,
                                                evidence={"not_on_sale": True})
@@ -1336,7 +1368,7 @@ class PrefillAdapter:
             def submission_allowed():
                 now = self.now()
                 dates = current_confirmed_dates(cfg, now)
-                return (auto_stop_ts is None or now < auto_stop_ts) and (dates is None or cand.date in dates)
+                return (auto_stop_ts is None or now < auto_stop_ts) and (dates is None or cand.date in dates) and self.execution_allowed()
 
             while True:
                 if self.stop() or not submission_allowed():
@@ -1348,6 +1380,13 @@ class PrefillAdapter:
                 if self.stop() or not submission_allowed():
                     return PrefillExecutionOutcome("handled", tuple(sold_out_list), last_intent, last_result)
                 if button is None:
+                    if stage not in ("countdown_behind", "unlock_timeout"):
+                        order_journal.mark(run_id, "prefill_handoff",
+                                           detail={"stage": stage, "train": cand.train_code, "seat": cand.seat})
+                        reason = "预填页面或行程信息无法核实，请人工检查后重新授权。"
+                        self.log(f"{cand.train_code} {cand.seat}：{reason}")
+                        return PrefillExecutionOutcome("handled", tuple(sold_out_list), last_intent,
+                                                       OrderResult("verification", reason))
                     return fallback(cand, stage)
                 unlock_wait_ms = round((time.monotonic() - wait_started) * 1000, 3)
 
@@ -1368,12 +1407,13 @@ class PrefillAdapter:
                     return PrefillExecutionOutcome("handled", tuple(sold_out_list), intent, err_res)
 
                 def mark(stage, detail_payload=None, iid=intent.intent_id):
-                    order_journal.mark(run_id, stage, iid, detail_payload)
+                    sequence = order_journal.mark(run_id, stage, iid, detail_payload)
                     if on_stage and stage in ("regular_confirm_dispatched", "regular_auto_reconcile"):
                         try:
                             on_stage(stage)
                         except Exception:
                             self.log("预填进度显示暂未更新，订单处理继续。")
+                    return sequence
 
                 try:
                     if on_order:
@@ -1384,6 +1424,7 @@ class PrefillAdapter:
                         trip_route=(cfg.get("from_station_cn", ""), cfg.get("to_station_cn", "")),
                     )
                     order_page.submission_allowed = submission_allowed
+                    order_page.verify_account = self.verify_account
                     try:
                         if self._deliver_buy_click(button, plan, cand, order_page, unlock_wait_ms):
                             result = self._resolve_after_buy_click(
@@ -1425,6 +1466,10 @@ class PrefillAdapter:
                 if on_order:
                     on_order(intent, result)
 
+                if result.no_order:
+                    if self.stop() or not submission_allowed():
+                        return PrefillExecutionOutcome("handled", tuple(sold_out_list), intent, result)
+                    order_journal.require_clear()
                 if (result.status == "not_submitted" and result.no_order
                         and result.evidence.get("click_rejected") is True):
                     return fallback(cand, "click_rejected")

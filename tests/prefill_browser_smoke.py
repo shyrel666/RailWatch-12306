@@ -15,11 +15,10 @@ from selenium.webdriver.chrome.service import Service
 
 from railwatch_bridge import CHROMEDRIVER_PATH, RailWatchBridge
 from railwatch_order_page import OrderPage
-from railwatch_orders import OrderJournal
+from railwatch_orders import OrderIntent, OrderJournal
 from railwatch_prefill import (
     BEIJING_TZ,
     CONFIRMATION_SNAPSHOT_JS,
-    DISMISS_PREFILL_ALERT_JS,
     PrefillAdapter,
     PrefillFallback,
 )
@@ -257,6 +256,8 @@ class PrefillBrowserSmokeTests(unittest.TestCase):
         # 2. Simulate G8863 (both seats) sold out, then cross-tab switch to G8821 二等座 -> confirm form -> E888888!
         self.driver.execute_script(
             """
+            // Simulate a site notice that clears itself. RailWatch must never click it.
+            window.fixture.autoClearRejection = true;
             window.fixture.setOutcome('G8863', '二等座', 'sold_out');
             window.fixture.setOutcome('G8863', '一等座', 'sold_out');
             window.fixture.setOutcome('G8821', '二等座', 'confirm_form');
@@ -273,7 +274,19 @@ class PrefillBrowserSmokeTests(unittest.TestCase):
         self.assertEqual((outcome.last_result.status, outcome.last_result.order_id), ("pending_payment", "E888888"))
         self.assertEqual(self.journal.pending()["result"]["order_id"], "E888888")
 
-    def test_preclick_recheck_passengers_changed_falls_back_with_zero_clicks(self):
+    def test_train_times_changed_after_arming_cannot_become_confirmation_values(self):
+        adapter, plan, cfg = self.arm_single_or_pair()
+        self.driver.execute_script("""
+          fixture.unlock();
+          document.querySelectorAll('.ticket-time-num.txt-primary').forEach(e => e.textContent='09:01');
+        """)
+        outcome = adapter.execute_armed(plan, self.journal, "times-changed", cfg)
+        self.assertEqual((outcome.action, outcome.last_result.status), ("handled", "verification"))
+        self.assertEqual(self.fixture_clicks(), [])
+        self.assertEqual(self.fixture_confirm_clicks(), 0)
+        self.assertIsNone(self.journal.pending())
+
+    def test_preclick_recheck_passengers_changed_stops_with_zero_clicks(self):
         adapter, plan, cfg = self.arm_single_or_pair(train_code="G8821", seat_keyword="二等座", passengers="张三")
         self.driver.execute_script(
             """
@@ -282,18 +295,18 @@ class PrefillBrowserSmokeTests(unittest.TestCase):
             """
         )
         outcome = adapter.execute_armed(plan, self.journal, "recheck-passengers", cfg)
-        self.assertEqual(outcome.action, "fallback_to_query")
+        self.assertEqual(outcome.action, "handled")
         self.assertEqual(outcome.sold_out_candidates, ())
         self.assertIsNone(outcome.last_intent)
-        self.assertIsNone(outcome.last_result)
+        self.assertEqual(outcome.last_result.status, "verification")
         self.assertEqual(self.fixture_clicks(), [])
         self.assertEqual(self.fixture_confirm_clicks(), 0)
         self.assertIsNone(self.journal.pending())
         events = self.journal.run_events("recheck-passengers")
-        self.assertEqual([e["stage"] for e in events], ["prefill_fallback"])
+        self.assertEqual([e["stage"] for e in events], ["prefill_handoff"])
         self.assertEqual(events[0]["detail"], {"stage": "passengers_changed", "train": "G8821", "seat": "二等座"})
 
-    def test_preclick_recheck_residual_dialog_open_falls_back_with_zero_clicks(self):
+    def test_preclick_recheck_residual_dialog_open_stops_with_zero_clicks(self):
         adapter, plan, cfg = self.arm_single_or_pair(train_code="G8821", seat_keyword="二等座", passengers="张三")
         self.driver.execute_script(
             """
@@ -302,15 +315,15 @@ class PrefillBrowserSmokeTests(unittest.TestCase):
             """
         )
         outcome = adapter.execute_armed(plan, self.journal, "recheck-dialog", cfg)
-        self.assertEqual(outcome.action, "fallback_to_query")
+        self.assertEqual(outcome.action, "handled")
         self.assertEqual(outcome.sold_out_candidates, ())
         self.assertIsNone(outcome.last_intent)
-        self.assertIsNone(outcome.last_result)
+        self.assertEqual(outcome.last_result.status, "verification")
         self.assertEqual(self.fixture_clicks(), [])
         self.assertEqual(self.fixture_confirm_clicks(), 0)
         self.assertIsNone(self.journal.pending())
         events = self.journal.run_events("recheck-dialog")
-        self.assertEqual([e["stage"] for e in events], ["prefill_fallback"])
+        self.assertEqual([e["stage"] for e in events], ["prefill_handoff"])
         self.assertEqual(events[0]["detail"], {"stage": "dialog_open", "train": "G8821", "seat": "二等座"})
 
     def test_no_response_keeps_unknown_lock_and_blocks_resume(self):
@@ -376,6 +389,47 @@ class PrefillBrowserSmokeTests(unittest.TestCase):
             ["submitting", "inventory_found", "prefill_submit", "order_result", "verification"],
         )
 
+    def test_m1_identity_and_terms_are_structural_even_without_prefill_metadata(self):
+        self.driver.get((FIXTURES / "prefill-order.html").resolve().as_uri())
+        item = OrderIntent("regular", "G8843", "2026-11-21", "大兴机场", "天津西", "二等座", ("张三",))
+        page = OrderPage(self.driver, allow_fixture=True)
+        render = """
+        showPrefillConfirmModal({code:'G8843',from:'大兴机场',to:'天津西'},'二等座',['张三']);
+        const root=document.querySelector('.dzp-confirm .modal'), cells=root.querySelectorAll('td');
+        const header=root.querySelector('.modal-bd>div');
+        header.innerHTML=header.innerHTML.replace('08:00','13:02').replace('08:50','13:56');
+        """
+        for change, allowed in [
+            ("", True),
+            ("cells[4].innerText='外国护照';cells[5].innerText='E12****34'", True),
+            ("cells[4].innerText='港澳居民来往内地通行证';cells[5].innerText='H12****34'", True),
+            ("cells[4].innerText='外国人永久居留身份证'", True),
+            ("cells[4].innerText='未知证件'", False), ("cells[5].innerText='******************'", False),
+            ("header.append(' G8844')", False), ("header.innerHTML=header.innerHTML.replace('星期六','星期日')", False),
+            ("cells[1].innerText='李四'", False), ("cells[2].innerText='儿童票'", False),
+            ("cells[3].innerText='一等座'", False), ("root.append('附加条款')", False),
+            ("root.insertAdjacentHTML('beforeend','<input type=checkbox>')", False),
+            ("cells[4].innerText='港澳居民来往内地通行证(含非中国籍)';cells[5].innerText='H12****34'", True),
+            ("cells[4].innerText='外国人居留证';cells[5].innerText='A12****34'", True),
+            ("root.querySelector('.gsg-a').style.display='inline'", True),
+            ("root.querySelector('.zl-a').style.display='inline'", True),
+            ("root.querySelectorAll('.gsg-a,.zl-a').forEach(a=>a.style.display='inline')", True),
+            ("root.querySelector('.modal-hd').append(root.querySelector('.modal-close'))", True),
+            ("root.querySelector('.modal-bd').append(root.querySelector('.modal-close'))", False),
+            ("root.querySelector('.zl-a').style.display='inline';root.querySelector('.zl-a').innerText+='变更'", False),
+            ("root.querySelector('.gsg-a').style.display='inline';root.querySelector('.gsg-a').className='txt-primary'", False),
+            ("root.querySelector('.gsg-a').style.display='inline';root.querySelector('.gsg-a').parentNode.append(root.querySelector('.gsg-a'))", False),
+            ("root.querySelector('.zl-a').nextElementSibling.href='https://example.invalid/'", False),
+            ("root.querySelector('.zl-a').nextElementSibling.remove()", False),
+            ("root.querySelector('.gsg-a').nextElementSibling.remove()", False),
+            ("root.querySelector('.modal-bd').insertAdjacentHTML('beforeend','<a>额外链接</a>')", False),
+            ("root.querySelector('.modal-close').remove()", False),
+        ]:
+            with self.subTest(change=change):
+                self.driver.execute_script(render + change)
+                self.assertEqual(page._regular_prompt_matches(page.confirmation_button(), item), allowed)
+        self.assertEqual(self.fixture_confirm_clicks(), 0)
+
     def test_direct_confirm_verifies_up_box_and_confirms_once_to_pending_payment(self):
         logs = []
         adapter, plan, cfg = self.arm_single_or_pair(train_code="G8821", seat_keyword="二等座", passengers="张三")
@@ -390,7 +444,7 @@ class PrefillBrowserSmokeTests(unittest.TestCase):
                     "ok_btn_id": self.driver.execute_script(
                         "return document.querySelector('.modal a.btn.btn-primary.ok')?.id ?? null;"
                     ),
-                    "dismiss_result": self.driver.execute_script(DISMISS_PREFILL_ALERT_JS),
+                    "dismiss_result": self.fixture_confirm_clicks(),
                     "confirm_snap": self.driver.execute_script(CONFIRMATION_SNAPSHOT_JS),
                 }
             )
@@ -488,8 +542,11 @@ class PrefillBrowserSmokeTests(unittest.TestCase):
             """)
 
         with mock.patch.object(self.driver, 'get', side_effect=open_order_list) as navigation:
-            result = page.reconcile(selected, navigate=True)
-        navigation.assert_called_once()
+            self.assertEqual(page.reconcile(selected, navigate=True).status, "verification")
+            navigation.assert_not_called()
+        # The user finishes verification and opens the official order list.
+        open_order_list('https://kyfw.12306.cn/otn/view/train_order.html')
+        result = page.wait_result(selected)
         self.assertEqual((result.status, result.order_id), ('pending_payment', 'E888888'))
         self.assertEqual(self.driver.execute_script('return window.orderActions'), 0)
         result = self.journal.record(selected, result)
@@ -734,6 +791,8 @@ class PrefillBrowserSmokeTests(unittest.TestCase):
         adapter, plan, cfg = self.arm_single_or_pair(train_code="G8863,G8821", seat_keyword="二等座", passengers="张三")
         self.driver.execute_script(
             """
+            // Simulate a site notice that clears itself. RailWatch must never click it.
+            window.fixture.autoClearRejection = true;
             window.fixture.setOutcome('G8863', '二等座', 'sold_out');
             window.fixture.unlock('G8863', '二等座');
             """
@@ -764,7 +823,7 @@ class PrefillBrowserSmokeTests(unittest.TestCase):
         )
         self.assertEqual(events[-1]["detail"], {"stage": "unlock_timeout", "train": "G8821", "seat": "二等座"})
 
-    def test_stale_buy_button_after_rerender_relocates_once_without_unknown_lock(self):
+    def test_stale_buy_button_after_rerender_is_not_reclicked(self):
         adapter, plan, cfg = self.arm_single_or_pair(train_code="G8821", seat_keyword="二等座", passengers="张三")
         orig_wait_buy = adapter._wait_buy_button
         rerendered = []
@@ -784,28 +843,18 @@ class PrefillBrowserSmokeTests(unittest.TestCase):
             """
         )
         outcome = adapter.execute_armed(plan, self.journal, "stale-rerender", cfg)
-        self.assertEqual(outcome.action, "sold_out_all")
-        self.assertEqual(outcome.last_result.status, "sold_out")
+        self.assertEqual(outcome.action, "fallback_to_query")
+        self.assertEqual(outcome.last_result.status, "not_submitted")
         self.assertTrue(outcome.last_result.no_order)
-        self.assertEqual(self.fixture_clicks(), ["G8821|二等座"])
+        self.assertEqual(self.fixture_clicks(), [])
         self.assertEqual(self.fixture_confirm_clicks(), 0)
         self.assertIsNone(self.journal.pending())
-
         events = self.journal.run_events("stale-rerender")
-        self.assertEqual(
-            [e["stage"] for e in events],
-            [
-                "submitting",
-                "inventory_found",
-                "prefill_submit",
-                "prefill_click_rejected",
-                "prefill_submit",
-                "prefill_official_rejected",
-                "order_result",
-                "confirmed_failure",
-            ],
-        )
-        self.assertEqual(events[3]["detail"], {"kind": "StaleElementReferenceException"})
+        self.assertEqual([e["stage"] for e in events], [
+            "submitting", "inventory_found", "prefill_submit", "prefill_click_rejected",
+            "order_result", "confirmed_failure", "prefill_fallback"])
+        self.assertEqual(events[3]["detail"], {"kind": "StaleElementReferenceException",
+                                               "marker_sequence": str(events[2]["sequence"])})
         self.assertEqual({e["intent_id"] for e in events if e["intent_id"]}, {outcome.last_intent.intent_id})
 
     def test_prepare_rejects_persistent_detail_dialog_before_arming(self):

@@ -55,6 +55,7 @@ class RailWatchState:
     current_config: Mapping[str, object] = field(default_factory=dict)
     hits: Tuple[TicketHit, ...] = field(default_factory=tuple)
     task: Mapping[str, object] = field(default_factory=dict)
+    history_scan: Mapping[str, object] = field(default_factory=dict)
     order: Mapping[str, object] = field(default_factory=dict)
     human_action: Mapping[str, object] = field(default_factory=dict)
     prefill: Mapping[str, object] = field(default_factory=dict)

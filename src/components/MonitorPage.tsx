@@ -122,6 +122,10 @@ export function MonitorPage({
   const autoAlternateEnabled = config.auto_alternate;
 
   const order = status.order;
+  const historyBlocked = status.history_scan && status.history_scan.state !== "clear";
+  const canReview = order?.intent?.intent_id && order.order_revision && !status.monitoring &&
+    status.activity?.state !== "busy" && status.task?.status !== "stopping";
+
   const prefill = status.prefill;
   const prefillDirect = Boolean(prefill && !prefill.fallback);
   // Set only when the run asked for the pre-fill and prepared without it.
@@ -134,7 +138,7 @@ export function MonitorPage({
       draftConfig.to_station_cn.trim() &&
       dateRange.valid.length &&
       !status.monitoring &&
-      !unresolvedOrder &&
+      !unresolvedOrder && !(historyBlocked && (draftConfig.auto_submit || draftConfig.auto_alternate)) &&
       !automationIssue &&
       (!draftConfig.timer_enabled || draftConfig.sale_at),
   );
@@ -282,6 +286,7 @@ export function MonitorPage({
           description={`${prefillNotice}。到点后按常规余票查询执行，自动提交设置不变。`} />
       ) : null}
 
+      {historyBlocked ? <Alert type="warning" showIcon message="历史订单尚未核实，自动交易已暂停。请到订单中心逐项核对。" /> : null}
       {order?.status ? (
         <Alert
           id="monitor-attention"
@@ -321,18 +326,15 @@ export function MonitorPage({
               {unresolvedOrder ? (
                 <div className="st-command-actions">
                 {["pending_payment", "verification", "unknown"].includes(order.status) ? focusBrowserAction : null}
-                <Button
-                  disabled={status.monitoring || busy !== null}
-                  loading={busy === "continueOrder"}
-                  onClick={() => void runCommand("continueOrder")}
-                >
-                  继续处理／核对订单
-                </Button>
-                {order.intent?.intent_id && ["unknown", "verification"].includes(order.status) ? (
+                {canReview ? <Button disabled={busy !== null} loading={busy === "continueOrder"}
+                  onClick={() => void runCommand("continueOrder", { intent_id: order.intent!.intent_id, order_revision: order.order_revision })}>
+                  继续核对
+                </Button> : null}
+                {canReview && order.can_dismiss === true ? (
                   <Button
                     disabled={status.monitoring || busy !== null}
                     loading={busy === "dismissOrder"}
-                    onClick={() => void runCommand("dismissOrder", { intent_id: order.intent!.intent_id }, "已结束本次核对，可重新启动监控")}
+                    onClick={() => void runCommand("dismissOrder", { intent_id: order.intent!.intent_id, order_revision: order.order_revision }, "已结束本次本地核对")}
                   >
                     结束本次核对
                   </Button>

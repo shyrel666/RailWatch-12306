@@ -44,13 +44,12 @@ class AlternateFlow:
 
   def try_alternate_order(self, row, train_code: str, seat_name: str, intent=None):
     from railwatch_order_page import OrderPage
-    from railwatch_orders import OrderIntent, OrderResult
+    from railwatch_orders import OrderIntent, precheck_failure
     intent = intent or OrderIntent.from_config(self.cfg, train_code, seat_name, "alternate")
     page = getattr(self, "order_page", None) or OrderPage(self.driver)
     button = self.find_alternate_button(row, seat_name) if self.find_alternate_button else None
     if button is None:
-      return OrderResult("not_submitted", "目标席别候补按钮不可用", no_order=True,
-                         evidence={"candidate_unavailable": True})
+      return precheck_failure("目标席别候补按钮不可用", candidate_unavailable=True)
     if self.cfg.get("alternate_mode") == "multiple":
       return page.alternate(button, intent, plan_config=self.cfg)
     return page.alternate(button, intent)

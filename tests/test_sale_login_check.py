@@ -450,6 +450,7 @@ class SaleLoginCheckTests(unittest.TestCase):
 
                 def read_orders(*_args, **_kwargs):
                     self.assertEqual(now(), started_at)
+                    _kwargs["timing"]["complete"] = True
                     advance(2)
                     return []
 
@@ -479,6 +480,7 @@ class SaleLoginCheckTests(unittest.TestCase):
                     patch("railwatch_bridge.time.monotonic", lambda: elapsed),
                     patch("railwatch_bridge.beijing_now", lambda timestamp=None: beijing_now(now() if timestamp is None else timestamp)),
                     patch("railwatch_bridge.guard_browser", return_value=nullcontext()),
+                    patch("railwatch_bridge.account_identity", return_value="test"),
                     patch("railwatch_bridge.read_existing_orders", side_effect=read_orders) as read_existing,
                     patch("railwatch_bridge.TicketMonitor", side_effect=make_monitor),
                 ):

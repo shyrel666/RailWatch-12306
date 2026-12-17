@@ -157,12 +157,12 @@ function showQrConfirmDialog(train, seat, dialogNames) {
   host.style.display = '';
   host.innerHTML = `
     <div class="up-box" id="checkticketinfo_id">
-      <div class="up-box-hd">请核对以下信息</div>
+      <div class="up-box-hd">请核对以下信息<a class="close" title="关闭" href="javascript:;"></a></div>
       <div class="up-box-bd">
-        <div class="confirm-trip">${dateStr}（周五）${train.code}次 ${train.from}站（08:00开）—${train.to}站（08:50到）</div>
+        <div class="confirm-trip">${dateStr}（周六）${train.code}次 ${train.from}站（08:00开）—${train.to}站（08:50到）</div>
         <table class="confirm-passenger-table">
           <thead>
-            <tr><th>序号</th><th>席别</th><th>票种</th><th>姓名</th></tr>
+            <tr><th>序号</th><th>席别</th><th>票种</th><th>姓名</th><th>证件类型</th><th>证件号码</th></tr>
           </thead>
           <tbody>
             ${dialogNames.map((n, idx) => `
@@ -170,10 +170,11 @@ function showQrConfirmDialog(train, seat, dialogNames) {
                 <td>${idx + 1}</td>
                 <td>${seat}</td>
                 <td>成人票</td>
-                <td>${n}</td>
+                <td>${n}</td><td>中国居民身份证</td><td>1101***********123</td>
               </tr>`).join('')}
           </tbody>
         </table>
+        <p>*系统将随机为您申请席位，暂不支持自选席位。</p>
       </div>
       <div class="lay-btn">
         <a id="back_edit_id" class="btn92" href="javascript:;">返回修改</a>
@@ -196,13 +197,13 @@ function showPrefillConfirmModal(train, seat, dialogNames, opts = {}) {
   host.innerHTML = `
     <div class="dzp-confirm">
       <div class="modal">
+        <a href="javascript:;" class="modal-close" title="关闭"><i class="icon icon-close"></i></a>
         <div class="modal-hd">
           <div class="modal-tit">购票信息确认</div>
-          <a href="javascript:;" class="modal-close"></a>
         </div>
         <div class="modal-bd">
-          <div class="confirm-trip">${dateStr}（星期六）${train.code}次 ${train.from}（08:00开）- ${train.to}（08:50到）</div>
-          <table class="confirm-passenger-table">
+          <div><strong>${dateStr}</strong>（星期六）<strong class="ml-lg">${train.code}</strong>次  <strong class="ml-lg">${train.from}</strong>（08:00开）- <strong>${train.to}</strong>（08:50到）</div>
+          <div class="panel-table mt mb"><table class="list-table">
             <thead>
               <tr><th>序号</th><th>姓名</th><th>票种</th><th>席别</th><th>证件类型</th><th>证件号码</th></tr>
             </thead>
@@ -217,12 +218,13 @@ function showPrefillConfirmModal(train, seat, dialogNames, opts = {}) {
                   <td>1101***********123</td>
                 </tr>`).join('')}
             </tbody>
-          </table>
-          <div class="confirm-tips">*系统将随机为您申请席位，暂不支持自选席位。</div>
-          <div class="confirm-protocol">
-            提交订单表示已阅读并同意
-            <a href="javascript:;" class="txt-primary">《国铁集团铁路旅客运输规程》</a>
-            <a href="javascript:;" class="txt-primary">《服务条款》</a>
+          </table></div>
+          <div class="txt-primary">*系统将随机为您申请席位，暂不支持自选席位。</div>
+          <div><i class="icon icon-tips txt-lighter mr"></i>提交订单表示已阅读并同意
+            <a target="_blank" href="https://mobile.12306.cn/otsmobile/h5/otsbussiness/zhonglao/international-organizationRules/international-organizationRules.html" style="display:none" class="txt-primary zl-a">《中老铁路跨境旅客联运组织规则》</a>
+            <a target="_blank" href="https://mobile.12306.cn/otsmobile/h5/otsbussiness/info/transportationRules.html" class="txt-primary">《国铁集团铁路旅客运输规程》</a>
+            <a target="_blank" href="https://mobile.12306.cn/otsmobile/h5/otsbussiness/info/crossBorderPassenger.html" style="display:none" class="txt-primary gsg-a">《广深港高速铁路跨境旅客运输组织规则》</a>
+            <a target="_blank" href="https://mobile.12306.cn/otsmobile/h5/otsbussiness/info/serviceAnnouncement.html" class="txt-primary">《服务条款》</a>
           </div>
         </div>
         <div class="modal-ft">
@@ -251,13 +253,13 @@ function showConfirmForm(train, seat) {
   const form = document.getElementById('regular-confirm-form');
   form.style.display = '';
   form.innerHTML = `
-    <div id="ticket_info">${dateStr}（周五）${train.code}次${train.from}站（08:00开）—${train.to}站（08:50到）</div>
+    <div id="ticket_info">${dateStr}（周六）${train.code}次${train.from}站（08:00开）—${train.to}站（08:50到）</div>
     <div id="normal_passenger_id">
       ${names.map(n => `<label title="${n}"><input type="checkbox" checked>${n}（成人）</label>`).join('')}
     </div>
     <table>
       <thead>
-        <tr><th>序号</th><th>席别</th><th>票种</th><th>姓名</th></tr>
+        <tr><th>序号</th><th>席别</th><th>票种</th><th>姓名</th><th>证件类型</th><th>证件号码</th></tr>
       </thead>
       <tbody>
         ${names.map((n, i) => `
@@ -301,6 +303,7 @@ function handleBuyClick(train, seat) {
   const baseNames = configuredPassengers();
   if (mode === 'sold_out') {
     showDialog('很抱歉，当日该车次票已售完');
+    if (window.fixture.autoClearRejection) setTimeout(() => window.fixture.clearDialog(), 250);
   } else if (mode === 'not_on_sale') {
     showDialog('未到起售时间');
   } else if (mode === 'sold_out_verify') {

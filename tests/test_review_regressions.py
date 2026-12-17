@@ -56,7 +56,7 @@ class ReviewOrderTests(unittest.TestCase):
             self.assertEqual((result.status, result.order_id), ("unknown", ""))
         self.journal.record(self.intent, OrderResult("pending_payment", order_id="CURRENT", evidence={"matched": True}))
         switched = self.journal.record(self.intent, OrderResult("cancelled", order_id="OLD_ORDER", evidence={"matched": True}))
-        self.assertEqual((switched.status, switched.order_id), ("unknown", "CURRENT"))
+        self.assertEqual((switched.status, switched.order_id), ("pending_payment", "CURRENT"))
         self.card.update(order_id="CURRENT", state="已取消")
         self.journal.record(self.intent, self.page.result(self.intent, known_id="CURRENT"))
         self.assertIsNone(self.journal.pending())
@@ -294,7 +294,7 @@ class ReviewRuntimeTests(unittest.TestCase):
                 release = threading.Event()
                 try:
                     loads = self.block_readers(release)
-                    check = self.send("check", "continueOrder")
+                    check = self.send("check", "continueOrder", intent_id="id", order_revision="rev")
                     rehearsal = self.send("rehearsal", "rehearse")
                     self.send("stop", cancel).result(timeout=2)
                 finally:
@@ -314,9 +314,13 @@ class ReviewRuntimeTests(unittest.TestCase):
                 waiting, release = threading.Event(), threading.Event()
                 browser = Mock()
                 self.bridge._run_rehearsal = self.bridge._resume_order_worker = browser
+                payload = {"config": default_config()}
                 if start == "continueOrder":
                     self.bridge.order_journal.begin("pending", OrderIntent(
                         "regular", "G1", "2026-09-24", "北京", "上海", "二等座", ("测试甲",)), {})
+
+                    pending = self.bridge.order_journal.pending()
+                    payload = {"intent_id": pending["intent"]["intent_id"], "order_revision": pending["order_revision"]}
 
                 def delayed(*args):
                     result = factory(*args)
@@ -326,7 +330,7 @@ class ReviewRuntimeTests(unittest.TestCase):
 
                 with patch("railwatch_bridge." + target, delayed):
                     try:
-                        work = self.send("start", start, config=default_config())
+                        work = self.send("start", start, **payload)
                         self.assertTrue(waiting.wait(3))
                         cancel = self.send("stop", stop)
                     finally:
