@@ -12,10 +12,23 @@ function monitorStore() {
 }
 function tick(store: ReturnType<typeof createRailWatchStore>, snapshot: QuerySnapshot) {
   store.getState().applyMonitorTick({ run_id: snapshot.run_id ?? undefined, loop: snapshot.sequence, date: snapshot.conditions.date,
-    rows: snapshot.rows, snapshot });
+    snapshot });
 }
 
 describe("structured query ownership and per-date retention", () => {
+  test("compact and older dual-field ticks produce the same results and counters", () => {
+    const snapshot = querySnapshot();
+    const compact = monitorStore(), older = monitorStore();
+    tick(compact, snapshot);
+    older.getState().applyMonitorTick({ run_id: snapshot.run_id!, loop: snapshot.sequence, date: snapshot.conditions.date,
+      rows: snapshot.rows, snapshot });
+    for (const store of [compact, older]) {
+      expect(store.getState().results).toEqual(snapshot.rows);
+      expect(store.getState().monitorLoops).toBe(snapshot.sequence);
+    }
+    expect(compact.getState().queryViews).toEqual(older.getState().queryViews);
+  });
+
   test("two dates retain the same train independently; empty success clears only its date", () => {
     const store = monitorStore();
     const first = querySnapshot();

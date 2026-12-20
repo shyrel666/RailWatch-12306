@@ -726,6 +726,8 @@ class TicketMonitor(BaseHandler):
         self._prepared = False
         self._last_query_started = None
         self._query_clicked_at = None
+        self.prefill_countdown_until = None
+        self._confirmed_presale_rounds = 0
         self._sale_retries = 0
         self._sale_retry_disabled = False
         self._sale_retry = None
@@ -1216,7 +1218,28 @@ class TicketMonitor(BaseHandler):
         delay = interval
         if self._sale_focus_active() and self._last_query_started is not None:
             delay = max(0.0, interval - (time.monotonic() - self._last_query_started))
+            if self._sale_retry and self._sale_retry["retry"] is None:
+                self._sale_retry.update(interval_ms=round(interval * 1000, 1), wait_ms=round(delay * 1000, 1))
         self._sleep(delay)
+
+    def _prefill_regular_interval(self, interval, limit):
+        """Advance only the first regular interval after continuous pre-sale evidence."""
+        limiter = self.rate_limiter
+        mode = self.cfg.get("request_mode")
+        if (not limiter or mode not in ("fast", "balanced", "conservative")
+                or self.prefill_countdown_until is None or self._last_query_started is None or not limit
+                or self._sale_retries != limit or self._snapshot_sequence != limit + 1
+                or self._confirmed_presale_rounds != self._snapshot_sequence):
+            return interval
+        # Preserve custom tuning and any adaptive slowdown. Never grant a third fast retry.
+        preset = QUERY_STRATEGIES["modes"][mode]
+        if (self.cfg.get("interval") != preset["interval"] or limiter.risk_detected
+                or limiter.current_interval != limiter.base_interval):
+            return interval
+        # The browser countdown can lag the scheduled time. Don't advance across
+        # that estimate, or extend the existing wait if it looks much too late.
+        until_unlock = self.prefill_countdown_until - self._last_query_started
+        return min(interval, max(limiter.min_interval, until_unlock))
 
     def _sale_retry_delay(self, evidence, interval):
         """Start-to-start delay after this round. Shorter only on explicit pre-sale
@@ -1225,14 +1248,22 @@ class TicketMonitor(BaseHandler):
             return interval
         policy = QUERY_STRATEGIES["sale_start"]
         elapsed = self.server_time_sync.server_timestamp() - self.cfg["_target_timestamp"]
+        eligible = not self._sale_retry_disabled and 0 <= elapsed <= policy["presale_retry_window_seconds"]
+        limit = policy["presale_retry_limit"]
+        requests = self.last_query.get("requests")
+        if (eligible and self.prefill_countdown_until is not None and evidence == "rows"
+                and self._last_query_started is not None and type(requests) is int and requests == 1
+                and set(self.target_trains).issubset(row["train"] for row in self._row_snapshot)):
+            self._confirmed_presale_rounds += 1
         retry = None
-        if (not self._sale_retry_disabled and self._sale_retries < policy["presale_retry_limit"]
-                and 0 <= elapsed <= policy["presale_retry_window_seconds"]):
+        if eligible and self._sale_retries < limit:
             self._sale_retries += 1
             retry = self._sale_retries
         self._sale_retry = {"evidence": evidence, "retry": retry}
         if retry is None:
-            return interval
+            if self._last_query_started is not None:
+                self._sale_retry["regular_ms"] = round(interval * 1000, 1)
+            return self._prefill_regular_interval(interval, limit) if eligible else interval
         # Never slower than the task's own cadence (smart rate off can be below 1s).
         delay = min(policy["presale_retry_seconds"], interval)
         self.log(f"官方页面仍显示未开售，{delay:g} 秒后重查（{retry}/{policy['presale_retry_limit']}）")

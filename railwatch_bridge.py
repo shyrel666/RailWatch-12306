@@ -2738,6 +2738,8 @@ class RailWatchBridge:
                                 )
                         else:
                             monitor._needs_navigation = True
+                            if outcome.action == "fallback_to_query" and outcome.last_intent is None:
+                                monitor.prefill_countdown_until = outcome.countdown_until
                             if outcome.action == "sold_out_all" and config.get("auto_alternate"):
                                 monitor._prefer_alternate = True
                                 monitor._fallback_date = armed_prefill.date
@@ -3305,12 +3307,16 @@ $targets.Count
         if not self._owns_context():
             return
         self._monitor_last_tick = time.time()
-        rows = payload.get("rows") or []
-        self.query_results = rows
-        self.emit(
-            "monitorTick",
-            {**payload, "loop": int(payload.get("loop", 0)), "date": str(payload.get("date", "")), "rows": rows},
-        )
+        rows = payload.get("rows")
+        self.query_results = rows or []
+        tick = {**payload, "loop": int(payload.get("loop", 0)), "date": str(payload.get("date", ""))}
+        snapshot = payload.get("snapshot")
+        # TicketMonitor shares one list. JSON would serialize it twice. Keep rows for legacy ticks.
+        if isinstance(snapshot, dict) and isinstance(rows, list) and snapshot.get("rows") is rows:
+            del tick["rows"]
+        else:
+            tick["rows"] = self.query_results
+        self.emit("monitorTick", tick)
 
     def _handle_hit(self, payload: dict) -> None:
         if not self._owns_context():

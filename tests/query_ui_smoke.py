@@ -91,9 +91,9 @@ def main():
                                 "软卧": "--", "高级软卧": "--", "动卧": "--"}}], date)
                     snapshot = query_snapshot({**config, "date": date}, rows, run_id="ui-demo", query_id=f"ui-{seq}", sequence=seq, fetched_at=now - seq)
                     snapshots.append(snapshot)
-                    driver.execute_script("window.emitTestEvent('monitorTick',arguments[0])", {"run_id": "ui-demo", "loop": seq, "date": date, "rows": rows, "snapshot": snapshot})
+                    driver.execute_script("window.emitTestEvent('monitorTick',arguments[0])", {"run_id": "ui-demo", "loop": seq, "date": date, "snapshot": snapshot})
                 failed = query_snapshot({**config, "date": snapshots[0]["conditions"]["date"]}, [], run_id="ui-demo", query_id="ui-3", sequence=3, error="查询超时，保留上次成功结果")
-                driver.execute_script("window.emitTestEvent('monitorTick',arguments[0])", {"run_id": "ui-demo", "loop": 3, "date": failed["conditions"]["date"], "rows": [], "snapshot": failed})
+                driver.execute_script("window.emitTestEvent('monitorTick',arguments[0])", {"run_id": "ui-demo", "loop": 3, "date": failed["conditions"]["date"], "snapshot": failed})
                 wait.until(lambda d: len(d.find_elements("css selector", ".query-date-group")) == 2)
                 assert len(driver.find_elements("css selector", ".query-seat--available")) == 2
                 assert "本轮查询失败" in driver.find_element("css selector", ".st-results-panel").text

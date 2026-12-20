@@ -435,17 +435,18 @@ export type RenumberSuggestion = { train: string; date: string; candidates: Renu
 export type MissingTargets = { rounds: number; items: { train: string; date: string; candidates?: RenumberCandidate[] }[] };
 
 export type MonitorTickPayload = {
-  snapshot?: QuerySnapshot;
   run_id?: string;
   query_id?: string;
   fetched_at?: number | null;
   conditions?: unknown;
   loop: number;
   date: string;
-  rows: QueryResultRow[];
   /** Present on complete results only; an empty `items` clears an earlier hint. */
   missing_targets?: MissingTargets;
-};
+} & (
+  | { snapshot: QuerySnapshot; rows?: QueryResultRow[] }
+  | { snapshot?: undefined; rows: QueryResultRow[] }
+);
 
 export type NotifyPayload = {
   run_id?: string;

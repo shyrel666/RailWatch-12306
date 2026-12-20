@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Dict, List, Optional
 
@@ -17,26 +18,29 @@ DISPLAY_SEATS = tuple(seat.name for seat in SEAT_CAPABILITIES if seat.query)
 
 BATCH_ROWS_JS = ALTERNATE_ACTION_JS + r"""
 const table = document.getElementById('queryLeftTable');
-if (!table) return [];
+if (!table) return {elements:[], data:'[]'};
 const seatPrefixes = arguments[0];
 const headers = [...(table.closest('table')?.querySelectorAll('thead th') || [])]
   .map(h => h.innerText.replace(/\s+/g,'').trim());
-return [...table.querySelectorAll('tr[id^="ticket_"]')].filter(row => row.getClientRects().length).map(row => {
+const columns = Object.entries(seatPrefixes).map(([name,prefix]) =>
+  [name, prefix && 'td[id^="'+prefix+'_"]', headers.indexOf(name)]);
+const elements = [...table.querySelectorAll('tr[id^="ticket_"]')].filter(row => row.getClientRects().length);
+const rows = elements.map(row => {
   const field = row.querySelector('a.number,.train-number,.train-code') || row.cells[0];
   const train = (field?.innerText || '').trim().split(/\s+/)[0];
   const seats = {};
   const seat_indices = {};
   const alternate_available = {};
   let stars = 0;
-  for (const [name,prefix] of Object.entries(seatPrefixes)) {
-    const index = headers.indexOf(name);
+  for (const [name,selector,index] of columns) {
     if (index >= 0) seat_indices[name] = index;
-    const cell = (prefix && row.querySelector('td[id^="'+prefix+'_"]')) || (index >= 0 ? row.cells[index] : null);
+    const prefixed = selector && row.querySelector(selector);
+    const cell = prefixed || (index >= 0 ? row.cells[index] : null);
     seats[name] = cell ? cell.innerText.trim().replace(/\n/g,'') : null;
     if (seats[name] === '*') stars++;
-    // Waitlist actions must belong to the exact seat's prefixed cell.
-    const alternateCell = prefix && row.querySelector('td[id^="'+prefix+'_"]');
-    alternate_available[name] = !!rwAlternateAction(alternateCell);
+    // A plain text cell with no role cannot contain or itself be a waitlist control.
+    alternate_available[name] = !!(prefixed && (prefixed.childElementCount || prefixed.hasAttribute('role'))
+      && rwAlternateAction(prefixed));
   }
   const texts = selector => [...row.querySelectorAll(selector)].filter(el => el.getClientRects().length)
     .map(el => el.innerText.trim());
@@ -50,13 +54,15 @@ return [...table.querySelectorAll('tr[id^="ticket_"]')].filter(row => row.getCli
   const saleText = /起售/.test(action);
   const presale = {stars, sale_text:saleText, label:saleText ? action.slice(0,24) : null,
     book:[...row.querySelectorAll('a')].some(a => (a.textContent || '').trim() === '预订')};
-  return {element:row, train, raw:row.innerText.trim(), seats, seat_indices, alternate_available, presale,
+  return {train, raw:row.innerText.trim(), seats, seat_indices, alternate_available, presale,
     from_station:stations.length === 2 ? stations[0] : null,
     to_station:stations.length === 2 ? stations[1] : null,
     departure_time:times.length === 2 ? times[0] : null,
     arrival_time:times.length === 2 ? times[1] : null,
     arrival_day_offset:days.length === 1 ? dayLabels[days[0]] : null};
 });
+// WebDriver only needs to marshal the live row handles. Pack all plain fields together.
+return {elements, data: JSON.stringify(rows)};
 """
 
 
@@ -72,14 +78,17 @@ class RowParser:
 
   def snapshot_rows(self, seats=None) -> List[dict]:
     seats = DISPLAY_SEATS if seats is None else seats
-    values = self.driver.execute_script(BATCH_ROWS_JS, {seat: self.seat_type_get_prefix(seat) for seat in seats})
-    if not isinstance(values, list):
+    batch = self.driver.execute_script(BATCH_ROWS_JS, {seat: self.seat_type_get_prefix(seat) for seat in seats})
+    if not isinstance(batch, dict) or not isinstance(batch.get("elements"), list) or not isinstance(batch.get("data"), str):
       raise RuntimeError("无法读取查询结果快照")
+    values = json.loads(batch["data"])
+    if not isinstance(values, list) or len(values) != len(batch["elements"]):
+      raise RuntimeError("查询结果与页面行不匹配")
     result = []
-    for value in values:
+    for value, element in zip(values, batch["elements"], strict=True):
       train = self.extract_train_code(value.get("train", ""))
       if train:
-        result.append({**value, "train": train})
+        result.append({**value, "train": train, "element": element})
     return result
 
   @staticmethod

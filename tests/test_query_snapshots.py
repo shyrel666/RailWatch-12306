@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from gui_12306_0 import TicketMonitor
-from railwatch_bridge import RailWatchBridge
+from railwatch_bridge import RailWatchBridge, dumps_json
 from railwatch_policies import QUERY_STRATEGIES
 from railwatch_query import QueryExecutor, query_snapshot
 from railwatch_row_parser import RowParser
@@ -17,6 +17,16 @@ CONFIG = {"from_station_cn": "北京", "to_station_cn": "上海", "date": "2026-
 
 
 class QuerySnapshotTests(unittest.TestCase):
+    def test_incomplete_batch_never_pairs_data_with_the_wrong_row(self):
+        driver = Mock()
+        parser = RowParser(driver, lambda _: "ZE")
+        for batch in ({"data": '[{"train":"G1"}]', "elements": []},
+                      {"data": "[]", "elements": [object()]}, {"data": "null", "elements": []}):
+            with self.subTest(batch=batch):
+                driver.execute_script.return_value = batch
+                with self.assertRaises(RuntimeError):
+                    parser.snapshot_rows(["二等座"])
+
     def test_seat_states_come_only_from_single_inventory_cells(self):
         cases = [("3", "available", 3), ("有", "available", None), ("0", "unavailable", 0),
                  ("无", "unavailable", 0), ("候补", "alternate", None), ("不适用", "not_applicable", None),
@@ -101,6 +111,37 @@ class MonitorSnapshotTests(unittest.TestCase):
         self.assertEqual(events[0]["rows"][0]["date"], CONFIG["date"])
         self.assertEqual(events[0]["rows"][0]["seats"]["二等座"]["count"], 3)
         self.assertEqual(started[0]["conditions"]["date"], CONFIG["date"])
+
+    def test_monitor_tick_preserves_all_progress_data_across_json(self):
+        events = []
+        bridge = RailWatchBridge(self.enterContext(tempfile.TemporaryDirectory()), events.append)
+        self.addCleanup(bridge.notification_service.close)
+        for result in ({"status": "ok", "fetched_at": 90}, {"status": "empty", "fetched_at": 95},
+                       {"status": "rate_limited", "retry_after_seconds": 120, "reason": "HTTP 429"}):
+            with self.subTest(status=result["status"]):
+                monitor, progress, _ = self.monitor(result)
+                monitor.query_executor.current.return_value = True
+                monitor._run_single_loop(1, 3)
+                original, = progress
+                before = json.loads(dumps_json(original))
+                bridge._handle_progress(original)
+                tick = json.loads(dumps_json(events.pop()))
+                self.assertEqual(tick["event"], "monitorTick")
+                payload = tick["payload"]
+                payload.setdefault("rows", payload["snapshot"]["rows"])
+                self.assertEqual(payload, before)
+                self.assertEqual(bridge.query_results, before["rows"])
+                self.assertIs(original["rows"], original["snapshot"]["rows"])
+
+    def test_monitor_tick_preserves_independent_rows(self):
+        events = []
+        bridge = RailWatchBridge(self.enterContext(tempfile.TemporaryDirectory()), events.append)
+        self.addCleanup(bridge.notification_service.close)
+        rows = [{"train": "G101", "raw": "有"}]
+        for extra in ({}, {"snapshot": {"rows": []}}):
+            bridge._handle_progress({"rows": rows, **extra})
+            self.assertEqual(events.pop()["payload"]["rows"], rows)
+            self.assertEqual(bridge.query_results, rows)
 
     def test_failure_is_published_before_server_backoff(self):
         monitor, events, _ = self.monitor({"status": "rate_limited", "retry_after_seconds": 120, "reason": "HTTP 429"})

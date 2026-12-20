@@ -196,12 +196,52 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
                 ]
             }
         )
-        def select_tab(candidate):
-            for tab in adapter._detail_snapshot.return_value["tabs"]:
+        def select_tab(candidate, tabs):
+            for tab in tabs:
                 tab["active"] = tab["from_station"] == candidate.from_station
             return True
         adapter._ensure_candidate_tab = Mock(side_effect=select_tab)
         return adapter
+
+    def test_ready_candidate_reads_each_side_of_the_marker_once(self):
+        adapter = self.make_adapter()
+        candidate = self.plan.candidates[0]
+        # Exercise actual tab selection on a page where the first tab is already active.
+        del adapter._ensure_candidate_tab
+        button = Mock()
+        adapter._wait_buy_button = Mock(return_value=button)
+        self.assertEqual(adapter._prepare_candidate_button(self.plan, candidate, 1), (button, ""))
+        self.assertEqual(adapter._detail_snapshot.call_count, 2)  # Before and after the unlock.
+        adapter._detail_snapshot.reset_mock()
+        page = Mock()
+        page.action_stopped.return_value = page.dispatch_stopped.return_value = False
+        self.assertTrue(adapter._deliver_buy_click(button, self.plan, candidate, page))
+        self.assertEqual(adapter._detail_snapshot.call_count, 2)
+        page.mark.assert_called_once()
+        button.click.assert_called_once_with()
+
+    def test_entry_rechecks_card_and_passengers_after_writing_marker(self):
+        for change in ("seat", "passengers", "dialog"):
+            with self.subTest(change=change):
+                adapter = self.make_adapter()
+                detail = adapter._detail_snapshot.return_value
+                page = Mock()
+                page.action_stopped.return_value = page.dispatch_stopped.return_value = False
+                def mark(stage, payload):
+                    self.assertEqual(stage, "prefill_submit")
+                    if change == "seat":
+                        detail["cards"][0]["seats"][0]["buy_ready"] = False
+                    elif change == "passengers":
+                        detail["passengers_text"] = "李四"
+                    else:
+                        detail["dialogs"] = ["请先处理"]
+                    return 1
+                page.mark.side_effect = mark
+                button = Mock()
+                with self.assertRaisesRegex(ValueError, "预填信息已变化"):
+                    adapter._deliver_buy_click(button, self.plan, self.plan.candidates[0], page)
+                page.mark.assert_called_once()
+                button.click.assert_not_called()
 
     @staticmethod
     def settled_results(results):
@@ -244,6 +284,7 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
         adapter._wait_buy_button = Mock(return_value=None)
         outcome = adapter.execute_armed(self.plan, self.journal, "run-1", BASE_CONFIG)
         self.assertEqual(outcome.action, "fallback_to_query")
+        self.assertIsNone(outcome.countdown_until)
         self.assertIsNone(self.journal.pending())
         events = [e["stage"] for e in self.journal.run_events("run-1")]
         self.assertIn("prefill_fallback", events)
@@ -255,13 +296,16 @@ class PrefillExecutionOwnershipTests(unittest.TestCase):
             unonsale_visible=True, countdown_text="10秒",
             cards=[{"train_code": "G8821", "sale_label": "11月7日16点起售"}])
         adapter._wait_buy_button = Mock(return_value=Mock())
-        outcome = adapter.execute_armed(self.plan, self.journal, "behind", BASE_CONFIG)
+        with patch("railwatch_prefill.time.monotonic", return_value=100):
+            outcome = adapter.execute_armed(self.plan, self.journal, "behind", BASE_CONFIG)
         self.assertEqual(outcome.action, "fallback_to_query")
+        self.assertEqual(outcome.countdown_until, 110)
         adapter._wait_buy_button.assert_not_called()
         self.assertIsNone(self.journal.pending())
         events = self.journal.run_events("behind")
         self.assertEqual([e["stage"] for e in events], ["prefill_fallback"])
         self.assertEqual(events[0]["detail"]["stage"], "countdown_behind")
+        self.assertEqual(events[0]["detail"]["countdown_seconds"], 10)
 
     def test_imminent_or_ambiguous_countdown_still_waits_for_the_button(self):
         # Empty is what the live page shows in the last moments before unlocking.
@@ -683,7 +727,7 @@ class PrefillPreparationRegressionTests(unittest.TestCase):
         driver = Mock()
         driver.current_url = "file:///fixtures/prefill-order.html" if fixture else prefill.PREFILL_ORDER_URL
         driver.get.side_effect = lambda url: setattr(driver, "current_url", url)
-        driver.execute_script.return_value = rows
+        driver.execute_script.return_value = {"elements": [Mock() for _ in rows], "data": json.dumps(rows)}
         adapter = PrefillAdapter(driver, wait=lambda _: None, now=lambda: NOW_1550,
                                  allow_fixture=fixture, query_init_url="file:///fixtures/query.html" if fixture else prefill.QUERY_INIT_URL)
         adapter.execution_allowed = lambda: True
@@ -1445,6 +1489,23 @@ class BridgePrefillSafetyRegressionTests(unittest.TestCase):
                 self.assertEqual(bridge._prepare_query_page.call_count, 1)
                 self.assertEqual(waited, [])
                 self.assertTrue(bridge.state.human_action)
+
+    def test_only_a_fallback_before_any_order_passes_its_countdown_to_the_monitor(self):
+        for attempted in (False, True):
+            with self.subTest(attempted=attempted):
+                bridge, task = self.bridge()
+                adapter = Mock()
+                adapter.execute_armed.return_value = PrefillExecutionOutcome(
+                    "fallback_to_query", last_intent=Mock() if attempted else None, countdown_until=110)
+                ran = []
+                with patch("railwatch_bridge.time.time", return_value=NOW_1550), \
+                     patch("railwatch_bridge.guard_browser", return_value=nullcontext()), \
+                     patch.object(TicketMonitor, "prepare", return_value=True), \
+                     patch.object(TicketMonitor, "run", lambda monitor: ran.append(monitor.prefill_countdown_until)), \
+                     patch("railwatch_bridge.PrefillAdapter", return_value=adapter):
+                    adapter.prepare.return_value = ArmedPrefillPlan("2026-11-21", ("张三",), (), SALE_1600)
+                    bridge._monitor_worker(dict(BASE_CONFIG), task)
+                self.assertEqual(ran, [None if attempted else 110])
 
     def test_partial_prefill_fallback_keeps_regular_query_preference(self):
         bridge, task = self.bridge()

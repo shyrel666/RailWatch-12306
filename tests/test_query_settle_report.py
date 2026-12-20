@@ -69,6 +69,13 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report["statuses"], {"invalid": 2, "not_on_sale": 3, "ok": 2})
 
 
+    def test_report_distinguishes_the_normal_interval_from_the_remaining_wait(self):
+        retry = {"evidence": "rows", "retry": None, "regular_ms": 7160, "interval_ms": 5000, "wait_ms": 3613}
+        text = format_report(build_report([query(sale_offset_ms=3708, sale_retry=retry),
+                                           query(sale_offset_ms=4000, sale_retry={**retry, "wait_ms": None})]))
+        self.assertIn("常规间隔=7160ms 采用间隔=5000ms 计划等待=3613ms", text)
+        self.assertEqual(text.count("计划等待"), 1)
+
     def test_report_counts_resettles_and_keeps_retry_evidence_in_the_sequence(self):
         details = [query(resettle=[{"at": "query", "ok": True}, {"at": "scan", "ok": False}]),
                    query("invalid", resettle=[{"at": "query", "ok": False}]),

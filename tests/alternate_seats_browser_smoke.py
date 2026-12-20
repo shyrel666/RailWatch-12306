@@ -60,6 +60,8 @@ class AlternateSeatsBrowserTests(unittest.TestCase):
         for seat, (prefix, _) in SEATS.items():
             with self.subTest(seat=seat), tempfile.TemporaryDirectory() as directory:
                 self.prepare(seat)
+                # This path submits a single seat without opening the multi-choice editor.
+                self.config["alternate_mode"] = "single"
                 self.js("""
                   document.body.insertAdjacentHTML('beforeend','<table><tbody id=queryLeftTable></tbody></table>');
                   fixture.entryClicks=[];

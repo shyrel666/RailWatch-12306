@@ -183,10 +183,14 @@ def format_report(report):
         for item in report["sale_sequence"][:30]:
             presale = item["presale"] or {}
             retry = item["sale_retry"] if isinstance(item["sale_retry"], dict) else {}
+            cadence = ""
+            if all(number(retry.get(key)) for key in ("regular_ms", "interval_ms", "wait_ms")):
+                cadence = (f" 常规间隔={retry['regular_ms']:g}ms 采用间隔={retry['interval_ms']:g}ms"
+                           f" 计划等待={retry['wait_ms']:g}ms")
             lines.append(f"  {item['offset_ms'] / 1000:+.1f}s {item['status']} requests={item['requests']} "
                          f"起售文字 {presale.get('sale_text_rows', '-')}/{presale.get('rows', '-')}"
                          + (f" 未开售证据={retry.get('evidence')} 快速重查={retry.get('retry') or '否'}"
-                            if retry.get("evidence") else ""))
+                            if retry.get("evidence") else "") + cadence)
     return "\n".join(lines)
 
 

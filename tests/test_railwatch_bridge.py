@@ -1977,6 +1977,21 @@ class RailWatchBridgeContractTests(unittest.TestCase):
         self.assertEqual(tick["payload"]["rows"], [{"train": "G7", "raw": "G7 有"}])
         self.assertEqual(bridge.query_results, [{"train": "G7", "raw": "G7 有"}])
 
+    def test_monitor_tick_sends_shared_rows_only_inside_snapshot(self):
+        from railwatch_bridge import RailWatchBridge
+
+        events = []
+        bridge = RailWatchBridge(data_dir=temp_data_dir(self), event_callback=events.append)
+        self.addCleanup(bridge.notification_service.close)
+        for rows in ([{"train": "G7", "raw": "G7 有"}], []):
+            progress = {"loop": 3, "date": "2026-06-10", "rows": rows, "snapshot": {"rows": rows}}
+            bridge._handle_progress(progress)
+            tick = events.pop()["payload"]
+            self.assertNotIn("rows", tick)
+            self.assertIs(tick["snapshot"]["rows"], rows)
+            self.assertIs(progress["rows"], rows)
+            self.assertEqual(bridge.query_results, rows)
+
     def test_handle_hit_emits_structured_hit_and_state(self):
         from railwatch_bridge import RailWatchBridge
 

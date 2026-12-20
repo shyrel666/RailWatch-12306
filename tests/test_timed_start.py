@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from gui_12306_0 import TicketMonitor
 from railwatch_bridge import RailWatchBridge
 from railwatch_orders import OrderJournal
+from railwatch_policies import QUERY_STRATEGIES
 from railwatch_query import QueryExecutor
 from railwatch_task import MonitorTask
 from railwatch_dates import beijing_now
@@ -176,6 +177,79 @@ class SaleRetryTests(unittest.TestCase):
         self.assertIn("官方页面仍显示未开售，1 秒后重查（1/2）", monitor.logs)
         self.assertIn("官方页面仍显示未开售，1 秒后重查（2/2）", monitor.logs)
         monitor._find_hit_row.assert_called()  # Matching still inspects every round.
+
+    def fallback(self, countdown_until=24., **changes):
+        monitor = self.monitor(**{"request_mode": "conservative", "interval": 6, "train_code": "G101", **changes})
+        monitor.prefill_countdown_until = countdown_until
+        monitor.click_query_button = Mock(return_value=True)
+        def query(click, *args, **kwargs):
+            self.assertTrue(click())
+            return {"status": "ok", "requests": 1}
+        monitor.query_executor.execute.side_effect = query
+        return monitor
+
+    def test_first_regular_interval_after_countdown_fallback_uses_preset_floor_once(self):
+        for mode, base, minimum in (("conservative", 6, 5), ("balanced", 5, 4), ("fast", 3, 3)):
+            with self.subTest(mode=mode), patch("gui_12306_0.time.monotonic", return_value=100):
+                monitor = self.fallback(request_mode=mode, interval=base)
+                regular = base * 1.2
+                self.assertEqual(self.waits(monitor, 4, regular), [1, 1, minimum, regular])
+                self.assertEqual(monitor._sale_retries, 2)
+                self.assertEqual(monitor.rate_limiter.current_interval, base)
+
+    def test_fallback_still_counts_processing_and_records_the_actual_plan(self):
+        monitor = self.fallback()
+        monitor.order_journal = Mock()
+        now = [20.]
+        def snapshot(seats):
+            now[0] += 1.387
+            return [presale_row()]
+        monitor.row_parser.snapshot_rows.side_effect = snapshot
+        with patch("gui_12306_0.time.monotonic", lambda: now[0]):
+            waits = self.waits(monitor, 3, 7.16)
+        self.assertEqual(waits[:2], [0, 0])
+        self.assertAlmostEqual(waits[2], 3.613)
+        detail = [call.kwargs["detail"] for call in monitor.order_journal.record_telemetry.call_args_list
+                  if call.args[1] == "query_timing"][-1]
+        self.assertEqual(detail["sale_retry"], {"evidence": "rows", "retry": None, "regular_ms": 7160,
+                                                "interval_ms": 5000, "wait_ms": 3613})
+
+    def test_fallback_does_not_advance_a_query_past_the_displayed_countdown_or_add_wait(self):
+        for remaining, expected in ((4, 5), (5.75, 5.75), (8, 7.2)):
+            with self.subTest(remaining=remaining), patch("gui_12306_0.time.monotonic", return_value=100):
+                self.assertEqual(self.waits(self.fallback(countdown_until=100 + remaining), 3, 7.2),
+                                 [1, 1, expected])
+
+    def test_fallback_preserves_other_paths_custom_settings_and_missing_targets(self):
+        for changes in ({"countdown_until": None}, {"smart_rate": False},
+                        {"request_mode": "legacy"}, {"interval": 7}, {"train_code": "G101,G102"}):
+            with self.subTest(changes=changes), patch("gui_12306_0.time.monotonic", return_value=100):
+                self.assertEqual(self.waits(self.fallback(**changes), 3, 7.2), [1, 1, 7.2])
+
+    def test_fallback_requires_consecutive_confirmed_queries_and_no_backoff(self):
+        for signal in ("prompt", "unknown_requests", "empty", "timeout", "risk", "disabled", "late"):
+            with self.subTest(signal=signal), patch("gui_12306_0.time.monotonic", return_value=100):
+                monitor = self.fallback()
+                if signal in ("prompt", "unknown_requests", "empty"):
+                    first = {"prompt": {"status": "not_on_sale", "requests": 1},
+                             "unknown_requests": {"status": "ok"}, "empty": {"status": "empty"}}[signal]
+                    results = iter([first] + [{"status": "ok", "requests": 1}] * 3)
+                    monitor.query_executor.execute.side_effect = lambda click, *a, **kw: click() and next(results)
+                elif signal == "timeout":
+                    monitor.rate_limiter.on_timeout()
+                elif signal == "risk":
+                    monitor.rate_limiter.on_error("操作过快")
+                elif signal == "disabled":
+                    monitor._sale_retry_disabled = True
+                elif signal == "late":
+                    monitor.server_time_sync.server_timestamp.return_value = 1011
+                expected = [1, 7.2] if signal == "empty" else [7.2, 7.2]
+                self.assertEqual(self.waits(monitor, 4, 7.2)[-2:], expected)
+
+    def test_zero_retry_budget_disables_the_fallback_adjustment(self):
+        with patch.dict(QUERY_STRATEGIES["sale_start"], presale_retry_limit=0), \
+             patch("gui_12306_0.time.monotonic", return_value=100):
+            self.assertEqual(self.waits(self.fallback(), 3, 7.2), [7.2] * 3)
 
     def test_retry_applies_only_within_the_window_after_the_sale_time(self):
         for now, waits in ((999.0, [3]), (1000.0, [1]), (1010.0, [1]), (1010.5, [3]), (1050.0, [3])):

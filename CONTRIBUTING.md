@@ -70,6 +70,75 @@ python -X utf8 tests/runtime_order_smoke.py --non-ascii-profile
 python -X utf8 tests/packaged_smoke.py --non-ascii-profile
 ```
 
+## Monitor IPC Benchmark
+
+Activate the project Python environment and use the Node version in `.nvmrc`. From the repository root,
+run `node benchmarks/monitor-ipc.mjs --stats` to measure 20, 100 and 300 synthetic trains. Each size
+gets five warmups and 101 timed messages. Latency covers a request over a pipe, Python event encoding,
+the return pipe and Node JSON parsing. The byte count excludes the line ending. The benchmark uses
+a temporary data directory and runs without Chrome, a live account or the renderer.
+
+For a before/after comparison, install Fast Anything separately and scan before editing. Its CLI
+requires Node.js 24.14 or later. Keep Node.js 22 on the maintenance project's PATH for the application
+and the IPC workload. Run the CLI with the newer Node executable and the installed package's
+`dist/cli.js` entry point. The commands below use `fast-anything` for that invocation.
+
+```bash
+# Install once in a separate Node.js 24.14+ environment with npm install -g @el4cteo/fast-anything@3.1.1
+fast-anything doctor
+fast-anything scan --whole --no-infer --workload monitor-ipc
+fast-anything prepare --native --focus railwatch_bridge.py
+# Edit railwatch_bridge.py in the returned trial directory. Use the printed attempt ID below.
+fast-anything verify --attempt a1
+fast-anything diff
+fast-anything report
+```
+
+The comparison includes process startup. Without `--stats`, the script prints a deterministic digest
+of decoded events. It checks any duplicate top-level rows against the snapshot before omitting them
+from the digest. Run the full verification suite above for changes to the runtime protocol.
+
+## Sale-time browser benchmarks
+
+Use a local Chrome installation. For these browser commands only, set `SE_CHROMEDRIVER` to the absolute
+path of a matching driver outside the checkout. Fast Anything excludes ignored binaries from its working
+copies. Both workloads use temporary browser profiles, block HTTP and HTTPS, and read synthetic local pages.
+
+```bash
+python -B benchmarks/sale_browser.py snapshot --stats
+python -B benchmarks/sale_browser.py prefill --stats
+fast-anything scan --whole --no-infer --workload sale-snapshot
+fast-anything prepare --native --focus railwatch_row_parser.py
+```
+
+For the prefill comparison use `sale-prefill` and `railwatch_prefill.py` in the last two commands. Follow
+the verification steps above for each trial. The snapshot benchmark checks row handles and hashes all
+plain row data. The prefill benchmark starts with an unlocked fixture and simulates the journal marker
+and click. Its timing excludes the site's countdown, network and order processing. Run
+`python tests/browser_smoke.py`, `python tests/prefill_browser_smoke.py`, `python tests/order_browser_smoke.py`
+and `python tests/alternate_seats_browser_smoke.py` for the browser regressions. Restore the original
+environment before the full unit suite so driver discovery tests use their temporary drivers.
+
+## Pre-sale fallback replay
+
+Run `python -B benchmarks/sale_fallback.py --stats` to replay a countdown fallback across several
+regular intervals and countdown values with a virtual clock. The anonymized trace has three pre-sale
+responses. It models a bookable fourth result to check matching. It cannot establish when inventory
+actually appeared. The historic fallback only proves the countdown exceeded three seconds. The timed
+workload uses four seconds and the virtual replay also tests eight to fifteen seconds.
+The original random interval was unrecorded, so the replay approximates it from the third click
+acknowledgement and the next click marker. The benchmark runs offline with a fake query executor.
+
+```bash
+fast-anything scan --whole --no-infer --workload sale-fallback
+fast-anything prepare --native --focus gui_12306_0.py
+```
+
+Follow the verification steps above. Without `--stats`, the command waits in real time only from the
+third result to the fourth click. Fast Anything also measures interpreter startup and setup. For new
+local recordings, `python -B scripts/query_settle_report.py` shows the sampled interval, selected
+interval and remaining planned wait when pre-sale evidence persists after the short retries.
+
 ## Release Checks
 
 Pushing a version tag runs the Windows and macOS CI jobs inside **Package Release** alongside the installer builds. Check that workflow for the tag's test results. A manual single-platform release also runs both CI jobs.

@@ -285,6 +285,24 @@ class BrowserQueryTests(unittest.TestCase):
         self.assertEqual([(hit["train_code"], hit["seat_type"]) for hit in hits], [("G101", "二等座")])
         self.assertEqual(self.driver.execute_script("return fixture.clicks"), 2)
 
+    def test_countdown_fallback_returns_to_regular_intervals_and_finds_the_first_bookable_row(self):
+        from unittest.mock import Mock
+        clock = Mock()
+        clock.server_timestamp.return_value = 1005
+        monitor, _, hits = self.settle_monitor(timer_enabled=True, _target_timestamp=1000, smart_rate=True,
+                                               request_mode="conservative", interval=6, clock=clock)
+        monitor.prefill_countdown_until = time.monotonic() + 4
+        self.driver.execute_script("fixture.mode='presale'")
+        for index in range(1, 5):
+            self.assertFalse(monitor._run_single_loop(index, 7.2))
+            if index > 2:
+                self.assertEqual(monitor._sale_retry["interval_ms"], 5000 if index == 3 else 7200)
+        self.assertEqual(hits, [])
+        self.driver.execute_script("fixture.mode='twoStage'; fixture.stageDelay=5000")
+        self.assertTrue(monitor._run_single_loop(5, 7.2))
+        self.assertEqual([(h["train_code"], h["seat_type"]) for h in hits], [("G101", "二等座")])
+        self.assertEqual(self.driver.execute_script("return fixture.clicks"), 5)
+
     def test_not_on_sale_prompt_records_whether_the_query_was_sent(self):
         for mode, requests in (("dialog", 0), ("notOnSale", 1)):
             with self.subTest(mode=mode):
@@ -516,6 +534,24 @@ class BrowserQueryTests(unittest.TestCase):
         # A cached seat value must not override a newer value on the page.
         self.driver.execute_script("document.getElementById('ZE_99').innerText='无'")
         self.assertIsNone(monitor._find_hit_row({}))
+
+    def test_snapshot_binds_each_visible_row_before_filtering_train_codes(self):
+        self.driver.execute_script("""
+          const table = document.getElementById('queryLeftTable');
+          table.closest('table').insertAdjacentHTML('afterbegin',
+            '<thead><tr><th>车次</th><th>二等座</th><th>一等座</th></tr></thead>');
+          table.innerHTML =
+            '<tr id="ticket_invalid"><td>无效</td><td>有</td></tr>'+
+            '<tr id="ticket_hidden" hidden><td>G102</td><td>有</td></tr>'+
+            '<tr id="ticket_a"><td>G103</td><td><a>候补</a></td><td id="ZY_a">有</td></tr>'+
+            '<tr id="ticket_b"><td>G104</td><td id="ZE_b"><div>候补</div></td><td>无</td></tr>';
+        """)
+        rows = RowParser(self.driver, SeatType.get_prefix).snapshot_rows()
+        self.assertEqual([(r["train"], r["element"].get_attribute("id")) for r in rows],
+                         [("G103", "ticket_a"), ("G104", "ticket_b")])
+        self.assertEqual([r["seats"]["二等座"] for r in rows], ["候补", "候补"])
+        self.assertEqual([r["alternate_available"]["二等座"] for r in rows], [False, True])
+        self.assertEqual([r["seat_indices"]["一等座"] for r in rows], [2, 2])
 
     def test_stale_row_is_invalid_then_recovered_without_querying_again(self):
         from selenium.common.exceptions import StaleElementReferenceException

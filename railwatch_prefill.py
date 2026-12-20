@@ -94,6 +94,7 @@ class PrefillExecutionOutcome:
     sold_out_candidates: tuple[PrefillCandidate, ...] = ()
     last_intent: Optional[OrderIntent] = None
     last_result: Optional[OrderResult] = None
+    countdown_until: Optional[float] = None  # Monotonic deadline, only on a countdown fallback.
 
 
 def regular_target_seats(config: dict) -> list[str]:
@@ -505,6 +506,7 @@ class PrefillAdapter:
         self.query_init_url = query_init_url
         self.prefill_order_url = prefill_order_url
         self._prepare_deadline: Optional[float] = None
+        self._fallback_countdown_seconds: Optional[int] = None
 
     def _preparation_allowed(self):
         return (not self.stop() and self.execution_allowed()
@@ -1077,13 +1079,10 @@ class PrefillAdapter:
         self.log(f"官方购票信息预填已完成核对（共 {len(armed.candidates)} 个候选），已驻留详情页待命。")
         return armed
 
-    def _ensure_candidate_tab(self, cand: PrefillCandidate) -> bool:
-        snap = self._detail_snapshot()
-        if not snap.get("tabs"):
-            return False
+    def _ensure_candidate_tab(self, cand: PrefillCandidate, tabs: list[dict]) -> bool:
         target_tab = next(
             (
-                t for t in snap["tabs"]
+                t for t in tabs
                 if t.get("from_station") == cand.from_station
                 and t.get("to_station") == cand.to_station
                 and month_day_matches(t.get("info", ""), cand.date)
@@ -1110,8 +1109,8 @@ class PrefillAdapter:
         )
 
     @staticmethod
-    def _countdown_behind(detail: dict, plan: ArmedPrefillPlan, cand: PrefillCandidate) -> bool:
-        """True when the page itself says this candidate's sale is still seconds away.
+    def _fallback_countdown(detail: dict, plan: ArmedPrefillPlan, cand: PrefillCandidate) -> Optional[int]:
+        """Return the remaining seconds when the page indicates a delayed sale.
 
         Waiting costs less than falling back only while unlocking is imminent.
         Judged from the snapshot already taken, and only when it is unambiguous:
@@ -1123,18 +1122,20 @@ class PrefillAdapter:
         if (len(active) != 1 or active[0].get("from_station") != cand.from_station
                 or active[0].get("to_station") != cand.to_station
                 or not month_day_matches(active[0].get("info", ""), cand.date)):
-            return False
+            return None
         if not detail.get("unonsale_visible"):
-            return False
+            return None
         for card in detail.get("cards", []):
             label = card.get("sale_label", "")
             if not label:
                 continue
             sale_at = parse_sale_label_timestamp(label, reference_timestamp=plan.target_timestamp)
             if sale_at is None or sale_at > plan.target_timestamp:
-                return False
+                return None
         remaining = parse_countdown_seconds(detail.get("countdown_text", ""))
-        return remaining is not None and remaining > ORDER_POLICIES["prefill_unlock_abort_countdown_seconds"]
+        if remaining is not None and remaining > ORDER_POLICIES["prefill_unlock_abort_countdown_seconds"]:
+            return remaining
+        return None
 
     def _prepare_candidate_button(self, plan: ArmedPrefillPlan, cand: PrefillCandidate, wait_budget: float):
         """Load, select and recheck the detail page before claiming an intent."""
@@ -1145,9 +1146,10 @@ class PrefillAdapter:
             if not detail.get("tabs"):
                 self.driver.get(self.prefill_order_url)
                 detail = self._wait_detail_tabs(3.0) or {}
-            if not detail.get("tabs") or not self._ensure_candidate_tab(cand):
+            if not detail.get("tabs") or not self._ensure_candidate_tab(cand, detail["tabs"]):
                 return None, "detail_unavailable"
-            if self._countdown_behind(detail, plan, cand):
+            self._fallback_countdown_seconds = self._fallback_countdown(detail, plan, cand)
+            if self._fallback_countdown_seconds is not None:
                 return None, "countdown_behind"
             button = self._wait_buy_button(cand, wait_budget)
             if button is None:
@@ -1184,12 +1186,12 @@ class PrefillAdapter:
             detail["unlock_wait_ms"] = unlock_wait_ms
         if order_page.action_stopped():
             return False
-        def exact_card():
-            cards = self._detail_snapshot().get("cards", [])
-            return [c for c in cards if c.get("train_code") == cand.train_code and c.get("from_station") == cand.from_station
+        def exact_card(detail_snapshot):
+            return [c for c in detail_snapshot.get("cards", [])
+                    if c.get("train_code") == cand.train_code and c.get("from_station") == cand.from_station
                     and c.get("to_station") == cand.to_station and len([s for s in c["seats"]
                     if s["seat"] == cand.seat and s["buy_ready"]]) == 1]
-        cards = exact_card()
+        cards = exact_card(self._detail_snapshot())
         if len(cards) != 1:
             raise ValueError("预填车次席别不唯一")
         if cand.trip_times != tuple(cards[0].get("times", [])):
@@ -1202,9 +1204,10 @@ class PrefillAdapter:
         if order_page.action_stopped():
             order_page.mark("dispatch_stopped", {"stage": "prefill_submit", "marker_sequence": marker})
             return False
+        # Re-read after the durable marker. Validate the card, trip and passengers in the same DOM state.
         checked = self._detail_snapshot()
         active = [tab for tab in checked.get("tabs", []) if tab.get("active")]
-        if (cards != exact_card() or checked.get("dialogs") or len(active) != 1 or active[0].get("from_station") != cand.from_station
+        if (cards != exact_card(checked) or checked.get("dialogs") or len(active) != 1 or active[0].get("from_station") != cand.from_station
                 or active[0].get("to_station") != cand.to_station or not month_day_matches(active[0].get("info", ""), cand.date)
                 or not passengers_span_matches(checked.get("passengers_text", ""), plan.passengers)):
             raise ValueError("预填信息已变化")
@@ -1358,11 +1361,16 @@ class PrefillAdapter:
         auto_stop_ts = resolve_optional_beijing_timestamp(cfg.get("auto_stop_at"), "自动停止时间")
 
         def fallback(cand, stage):
+            detail = {"stage": stage, "train": cand.train_code, "seat": cand.seat}
+            countdown_until = None
+            if stage == "countdown_behind" and self._fallback_countdown_seconds is not None:
+                detail["countdown_seconds"] = self._fallback_countdown_seconds
+                countdown_until = time.monotonic() + self._fallback_countdown_seconds
             message = FALLBACK_MESSAGES.get(stage, "官方预填暂不可用，已回退常规余票查询。")
             self.log(f"{cand.train_code} {cand.seat}：{message}")
-            order_journal.mark(run_id, "prefill_fallback",
-                               detail={"stage": stage, "train": cand.train_code, "seat": cand.seat})
-            return PrefillExecutionOutcome("fallback_to_query", tuple(sold_out_list), last_intent, last_result)
+            order_journal.mark(run_id, "prefill_fallback", detail=detail)
+            return PrefillExecutionOutcome("fallback_to_query", tuple(sold_out_list), last_intent, last_result,
+                                           countdown_until=countdown_until)
 
         for idx, cand in enumerate(plan.candidates):
             def submission_allowed():

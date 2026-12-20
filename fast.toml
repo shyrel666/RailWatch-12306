@@ -1,0 +1,23 @@
+[[workload]]
+name = "monitor-ipc"
+run = ["node", "benchmarks/monitor-ipc.mjs"]
+warmup = 1
+timeout = "30s"
+
+[[workload]]
+name = "sale-snapshot"
+run = ["python", "-B", "benchmarks/sale_browser.py", "snapshot"]
+timeout = "60s"
+
+[[workload]]
+name = "sale-prefill"
+run = ["python", "-B", "benchmarks/sale_browser.py", "prefill"]
+timeout = "60s"
+
+[[workload]]
+name = "sale-fallback"
+run = ["python", "-B", "benchmarks/sale_fallback.py"]
+timeout = "30s"
+
+[checks]
+test = ["python", "-B", "-m", "unittest", "tests.test_query_snapshots", "tests.test_prefill", "tests.test_timed_start", "tests.test_query_strategy", "tests.test_query_settle_report"]
