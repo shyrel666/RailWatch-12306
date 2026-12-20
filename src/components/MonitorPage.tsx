@@ -8,7 +8,7 @@ import { hasUnresolvedOrder } from "../lib/dashboardState";
 import { automationConfigIssue } from "../lib/automationReadiness";
 import { DATE_STRATEGIES, dateStrategy, dateStrategySummary } from "../lib/dateStrategy";
 import { ORDER_POLICY, orderPolicySummary } from "../lib/orderPolicy";
-import { Bell, BellRing, CalendarRange, Layers, Lock, Play, ShieldCheck, Square } from "lucide-react";
+import { Bell, BellRing, CalendarRange, ChevronRight, Layers, Lock, Play, ShieldCheck, Square } from "lucide-react";
 import { Hint } from "./DisplayPrimitives";
 import { useRailWatchStore } from "../store/useRailWatchStore";
 import { railwatchStore, tripFingerprint } from "../store/railwatchStore";
@@ -35,6 +35,16 @@ function formatTripDate(date: string) {
     parsed.getDay()
   ];
   return `${parsed.getMonth() + 1}月${parsed.getDate()}日 ${weekday}`;
+}
+
+function formatShortBeijing(seconds: number) {
+  if (!Number.isFinite(seconds)) return "";
+  const date = new Date(seconds * 1000);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(date);
 }
 
 function HitCard({ hit }: { hit: TicketHit }) {
@@ -227,6 +237,8 @@ export function MonitorPage({
   };
   const focusBrowserAction = <Button size="small" loading={busy === "focusBrowser"}
     onClick={() => void runCommand("focusBrowser")}>切到受控浏览器</Button>;
+  const primaryFocusBrowserAction = <Button size="small" type="primary" loading={busy === "focusBrowser"}
+    onClick={() => void runCommand("focusBrowser")}>切到受控浏览器</Button>;
 
   return (
     <div className="signal-tower">
@@ -286,7 +298,21 @@ export function MonitorPage({
           description={`${prefillNotice}。到点后按常规余票查询执行，自动提交设置不变。`} />
       ) : null}
 
-      {historyBlocked ? <Alert type="warning" showIcon message="历史订单尚未核实，自动交易已暂停。请到订单中心逐项核对。" /> : null}
+      {historyBlocked ? (
+        <div role="alert" className="order-risk-strip">
+          <span className="order-risk-metric" aria-hidden="true">
+            {status.history_scan?.count == null ? <i className="lamp wait" /> : status.history_scan.count}
+          </span>
+          <div className="order-risk-copy">
+            <strong>{status.history_scan?.count == null ? "历史订单检查未完成" : "历史订单待核实"}</strong>
+            <span>自动交易已暂停，余票查询正常</span>
+          </div>
+          <Button type="text" size="small" className="order-risk-link" onClick={() => setActivePage("订单中心")}>
+            前往订单中心
+            <ChevronRight size={14} aria-hidden="true" />
+          </Button>
+        </div>
+      ) : null}
       {order?.status ? (
         <Alert
           id="monitor-attention"
@@ -325,7 +351,9 @@ export function MonitorPage({
               {order.intent?.kind === "alternate" ? <AlternateReview review={order.review} deadline={order.intent.deadline} windows={order.intent.new_train_windows} /> : null}
               {unresolvedOrder ? (
                 <div className="st-command-actions">
-                {["pending_payment", "verification", "unknown"].includes(order.status) ? focusBrowserAction : null}
+                {["pending_payment", "active"].includes(order.status) || order.official_status === "pending_payment" || order.official_status === "active"
+                  ? primaryFocusBrowserAction
+                  : ["verification", "unknown"].includes(order.status) ? focusBrowserAction : null}
                 {canReview ? <Button disabled={busy !== null} loading={busy === "continueOrder"}
                   onClick={() => void runCommand("continueOrder", { intent_id: order.intent!.intent_id, order_revision: order.order_revision })}>
                   继续核对
@@ -339,6 +367,20 @@ export function MonitorPage({
                     结束本次核对
                   </Button>
                 ) : null}
+                {canReview && order.can_manual_resolve === true && !order.observing ? (
+                  <Button
+                    disabled={status.monitoring || busy !== null}
+                    loading={busy === "manualResolveOrder"}
+                    onClick={() => void runCommand("manualResolveOrder", { intent_id: order.intent!.intent_id, order_revision: order.order_revision }, "已记录人工核实并解除锁定")}
+                  >
+                    已核实，解除锁定
+                  </Button>
+                ) : null}
+                {order.manual_resolve_after != null && !order.can_manual_resolve && !order.can_dismiss ? (() => {
+                  const gateText = formatShortBeijing(order.manual_resolve_after);
+                  const prefix = order.official_status === "active" || order.status === "active" ? "乘车日结束后" : "截止后";
+                  return gateText ? <span className="order-resolve-gate">{prefix}（{gateText}）可手动核实</span> : null;
+                })() : null}
                 </div>
               ) : null}
             </div>

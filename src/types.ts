@@ -209,6 +209,8 @@ type HistoryScan = { state: "pending" | "failed" | "blocked" | "clear"; count: n
 type OrderPermissions = {
   order_revision?: string;
   can_dismiss?: boolean;
+  can_manual_resolve?: boolean;
+  manual_resolve_after?: number | null;
   history_risks?: string[];
   verification?: string;
   last_observation?: string;
@@ -268,6 +270,7 @@ export type OfficialOrderStatus = "pending_payment" | "active" | "fulfilled" | "
 
 export type OrderHistorySummary = OrderPermissions & {
   archive_reviewed?: boolean;
+  manual_reviewed?: boolean;
   review?: AlternateReview;
   deadline?: string;
   new_train_windows?: NewTrainWindow[];
@@ -578,10 +581,18 @@ export type UpdateRuntimeState = {
   result?: UpdateCheckResult;
 };
 
+export type ConfirmFact = {
+  label: string;
+  value: string;
+  tone?: "warn" | "mono";
+};
+
 export type ConfirmRequestPayload = {
   id: string;
   title: string;
   message: string;
+  facts?: ConfirmFact[];
+  notes?: string[];
   okText?: string;
   cancelText?: string;
   kind?: "confirm" | "info";

@@ -1,6 +1,14 @@
+export type ConfirmationFact = {
+  label: string;
+  value: string;
+  tone?: "warn" | "mono";
+};
+
 export type ConfirmationPrompt = {
   title: string;
   message: string;
+  facts?: ConfirmationFact[];
+  notes?: string[];
   okText?: string;
   cancelText?: string;
   kind?: "confirm" | "info";

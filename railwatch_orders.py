@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import hashlib
+import math
 import re
 from datetime import date, datetime, timedelta, timezone
 import sqlite3
@@ -33,7 +34,9 @@ QUERY_TELEMETRY_STAGES = frozenset({"query_click", "query_result", "query_timing
 BUFFERED_TELEMETRY_STAGES = QUERY_TELEMETRY_STAGES | {"scheduler_wake"}
 OFFICIAL_STATUSES = frozenset({"pending_payment", "active", "fulfilled", "cancelled", "expired", "failed"})
 ARCHIVE_REVIEW = "archive_manually_reviewed"
+MANUAL_REVIEW = "manual_risk_reviewed"
 EVENT_LABELS = {ARCHIVE_REVIEW: "已凭独立终态凭证完成人工复核，保留原官网记录",
+                MANUAL_REVIEW: "用户已在应用内确认人工核实，解除本地风险锁定（保留原官网记录）",
                 "submitting": "订单意图已在本地保存", "regular_submit": "已记录普通单提交尝试",
                 "regular_auto_reconcile": "官网暂时异常，自动核对原订单",
                 "alternate_confirm_attempt": "已尝试确认原候补订单，后续仅核对结果",
@@ -194,11 +197,16 @@ class _Facts:
     queued: bool = False
     reserved: bool = False
     legacy: bool = False
+    legacy_origin: bool = False
     dismissed: bool = False
+    dismissed_observation: str = ""
+    post_dismiss_issue: bool = False
     archive_reviewed: bool = False
+    manual_reviewed: bool = False
     no_order: bool = False
     incomplete_history: bool = False
     issues: set = field(default_factory=set)
+    review_issues: set = field(default_factory=set)
 
     @property
     def unbound_choices(self):
@@ -207,6 +215,8 @@ class _Facts:
     def consume(self, seq, stage, at, detail, run):
         if stage == "submitting":
             self.legacy = "ledger_format" not in detail
+            if not self.reserved:
+                self.legacy_origin = self.legacy
             if (run or not self.legacy) and run != self.run:
                 self.issues.add("预留任务不一致")
             if self.reserved:
@@ -254,7 +264,9 @@ class _Facts:
         elif stage in OFFICIAL_STATUSES and not self.official:
             self.issues.add("官网状态缺少匹配证明")
         elif stage == "dismissed":
-            self.dismissed = detail.get("user_confirmed") is True
+            if detail.get("user_confirmed") is True:
+                self.dismissed = True
+                self.dismissed_observation = self.local_status
         elif stage == "order_result":
             status = detail.get("status")
             # Old order_result rows held just status and official. A partial
@@ -267,8 +279,18 @@ class _Facts:
             self.verification = detail.get("verification", "")
             if detail.get("incomplete_history"):
                 self.incomplete_history = True
+            was_queued = self.queued
+            queue_now = detail.get("queue_observed")
+            if queue_now is None:
+                queue_now = (bool(detail.get("queue")) and not was_queued) or status in ("queuing", "queueFailed")
+            else:
+                queue_now = bool(queue_now) or status in ("queuing", "queueFailed")
             if detail.get("queue") or status in ("queuing", "queueFailed"):
                 self.queued = True
+            if self.dismissed and queue_now:
+                self.post_dismiss_issue = True
+            if self.dismissed and detail.get("official") is not True and status not in ("unknown", "verification", "dismissed") and status != self.official:
+                self.post_dismiss_issue = True
             if detail.get("official") is True:
                 # Old events only have status + official. Never invent an ID.
                 oid = self.bound if legacy_result and "order_id" not in detail else detail.get("order_id")
@@ -307,6 +329,8 @@ class _Facts:
                 self.no_order = (legacy_closed or verified or local or refused) and not (self.pending or self.bound or self.queued)
         elif stage in ("queuing", "queueFailed"):
             self.queued = True
+            if self.dismissed:
+                self.post_dismiss_issue = True
 
     @property
     def can_dismiss(self):
@@ -314,39 +338,113 @@ class _Facts:
                 and not (self.bound or self.official or self.pending or self.queued or self.issues
                          or not self.reserved or self.dismissed or self.unbound_choices))
 
+    def manual_resolve_after(self, at=None):
+        """Earliest timestamp when a protected official order may be manually resolved."""
+        if self.official not in PROTECTED:
+            return None
+        now = time.time() if at is None else at
+        gate = None
+        if self.official == PAYMENT:
+            if self.dates_expired(now, days=0):
+                return None
+            review = self.result.review if isinstance(self.result.review, dict) else {}
+            deadline = review.get("payment_deadline_at")
+            if type(deadline) in (int, float) and math.isfinite(deadline) and deadline > 0:
+                gate = float(deadline)
+            else:
+                anchor = self.verified_at if self.verified_at is not None else self.updated
+                if type(anchor) in (int, float) and math.isfinite(anchor):
+                    gate = float(anchor) + (30 * 60 if self.intent.kind == "alternate" else 45 * 60)
+        elif self.official == "active":
+            beijing = timezone(timedelta(hours=8))
+            match = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})\s+([01]\d|2[0-3]):([0-5]\d)",
+                                 str(self.intent.deadline or "").strip())
+            if match:
+                try:
+                    gate = datetime(*(int(part) for part in match.groups()), tzinfo=beijing).timestamp()
+                except ValueError:
+                    gate = None
+            if gate is None:
+                try:
+                    dates = [date.fromisoformat(c.date) for c in self.intent.combinations]
+                    dates.extend(date.fromisoformat(w.date) for w in self.intent.new_train_windows)
+                    if dates:
+                        latest = max(dates)
+                        gate = datetime(latest.year, latest.month, latest.day, 23, 59, 59, tzinfo=beijing).timestamp()
+                except (ValueError, TypeError):
+                    gate = None
+        if gate is not None and now < gate:
+            return gate
+        return None
+
+    @property
+    def can_manual_resolve(self):
+        return not self.can_dismiss and (self.unresolved or bool(self.risks())) and self.manual_resolve_after() is None
+
+    def dates_expired(self, at=None, *, days=30):
+        try:
+            dates = [date.fromisoformat(c.date) for c in self.intent.combinations]
+            dates.extend(date.fromisoformat(w.date) for w in self.intent.new_train_windows)
+        except (ValueError, TypeError):
+            return False
+        if not dates:
+            return False
+        now = time.time() if at is None else at
+        return max(dates) + timedelta(days=days) < datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date()
+
     def reviewable_archive(self, at):
         # Expiry of the website search window alone is never evidence.
-        if (self.unresolved or self.archive_reviewed or not self.dismissed or not self.reserved
+        if (self.unresolved or self.archive_reviewed or self.manual_reviewed or not self.dismissed or not self.reserved
                 or not self.bound or self.bound != self.result.order_id or self.result.status != "dismissed"
                 or self.official not in PROTECTED or self.unbound_choices or self.pending or self.issues or self.queued
                 or self.intent.kind not in ("regular", "alternate")):
             return False
-        dates = [date.fromisoformat(c.date) for c in self.intent.combinations]
-        dates.extend(date.fromisoformat(w.date) for w in self.intent.new_train_windows)
-        return max(dates) + timedelta(days=30) < datetime.fromtimestamp(at, timezone(timedelta(hours=8))).date()
+        return self.dates_expired(at, days=30)
 
     def risks(self, *, selecting=False):
-        issues = self.issues.copy()
+        if not self.unresolved and self.manual_reviewed:
+            return sorted(self.review_issues)
+        issues = self.issues | self.review_issues
         if not self.reserved or (self.unbound_choices and not selecting) or self.intent.kind not in ("alternate", "regular"):
             issues.add("意图或组合不完整")
         if not self.unresolved and not self.archive_reviewed:
-            if self.official in PROTECTED:
-                issues.add("待支付或生效后缺少可信终态")
-            if self.pending or self.queued:
-                issues.add("尝试或排队未结算")
-            if self.official in TERMINAL:
-                if self.result.status != self.official or self.result.order_id != self.bound or self.dismissed and self.local_status != self.official:
-                    issues.add("终态与记录冲突")
-            elif not self.official and not (
-                    self.result.status == "dismissed" and self.dismissed and not self.bound
-                    and self.local_status in ("unknown", "verification")
-                    or self.result.status in ("sold_out", "not_submitted") and self.no_order
-                    and not self.bound and self.result.no_order):
-                issues.add("缺少完整结算证据")
+            legacy_clean = (
+                self.legacy_origin and self.dismissed and self.reserved
+                and not issues and not self.unbound_choices
+                and self.intent.kind in ("alternate", "regular")
+            )
+            legacy_unbound_dismissed = (
+                legacy_clean and not self.bound and not self.official
+                and not self.post_dismiss_issue
+                and self.result.status == "dismissed"
+                and self.dismissed_observation in ("unknown", "verification")
+                and (not self.queued or self.dates_expired(days=0))
+            )
+            legacy_expired_dismissed = (
+                legacy_clean and bool(self.bound) and self.official in PROTECTED
+                and not self.post_dismiss_issue
+                and self.dates_expired(days=30)
+            )
+            if not (legacy_unbound_dismissed or legacy_expired_dismissed):
+                if self.official in PROTECTED:
+                    issues.add("待支付或生效后缺少可信终态")
+                if self.pending or self.queued:
+                    issues.add("尝试或排队未结算")
+                if self.official in TERMINAL:
+                    if self.result.status != self.official or self.result.order_id != self.bound or self.dismissed and self.local_status != self.official:
+                        issues.add("终态与记录冲突")
+                elif not self.official and not (
+                        self.result.status == "dismissed" and self.dismissed and not self.bound
+                        and self.local_status in ("unknown", "verification")
+                        or self.result.status in ("sold_out", "not_submitted") and self.no_order
+                        and not self.bound and self.result.no_order):
+                    issues.add("缺少完整结算证据")
         return sorted(issues)
 
     def projection(self):
         return {"order_revision": self.revision, "can_dismiss": self.can_dismiss,
+                "can_manual_resolve": self.can_manual_resolve,
+                "manual_resolve_after": self.manual_resolve_after(),
                 "official_status": self.official or None, "verification": self.verification,
                 "last_observation": self.observation or None, "history_risks": self.risks()}
 
@@ -413,7 +511,7 @@ class OrderJournal:
         if lease is not None:
             try:
                 with self.connection() as db:
-                    db.execute("UPDATE order_events SET stage='resume_released' WHERE stage='resume_claimed'")
+                    db.execute("UPDATE order_events SET stage='resume_released' WHERE stage='resume_claimed' AND intent_id IN (SELECT intent_id FROM orders WHERE unresolved=1)")
             finally:
                 lease.close()
 
@@ -638,9 +736,22 @@ class OrderJournal:
                         facts.archive_reviewed = True
                     else:
                         facts.issues.add("人工复核凭证与原始记录不符")
+                elif stage == MANUAL_REVIEW:
+                    if (not facts.unresolved and not facts.manual_reviewed and not facts.archive_reviewed
+                            and run == facts.run
+                            and detail.get("revision") == f"{previous}-{digest.hexdigest()}"
+                            and detail.get("user_confirmed") is True
+                            and detail.get("order_id", "") == facts.bound):
+                        facts.manual_reviewed = True
+                        facts.review_issues.clear()
+                    else:
+                        facts.review_issues.add("人工核实记录与原始记录不符")
                 elif facts.archive_reviewed:
                     facts.issues.add("人工复核后记录发生变化")
                     facts.archive_reviewed = False
+                elif facts.manual_reviewed:
+                    facts.review_issues.add("人工核实后记录发生变化")
+                    facts.manual_reviewed = False
                 digest.update(json.dumps(event).encode())
                 facts.consume(seq, stage, at, detail, run)
         if facts.result.evidence.get("queue") in ("queuing", "queueFailed"):
@@ -806,11 +917,13 @@ class OrderJournal:
                 else:
                     result = replace(result, evidence={**result.evidence, "no_order_basis": basis})
             if not facts.unresolved and not official:
-                result = previous
+                result = facts.result
             elif result.status in ("unknown", "verification"):
                 verification = verification or result.status
                 result = previous if facts.official else replace(result, order_id="", evidence={}, no_order=False)
-            review = {**previous.review, **result.review}
+            prev_review = previous.review if isinstance(previous.review, dict) else {}
+            next_review = result.review if isinstance(result.review, dict) else {}
+            review = {**prev_review, **next_review}
             if verification and review.get("success_rate") is not None:
                 review["success_rate_status"] = "stale"
             result = replace(result, review=review)
@@ -818,7 +931,8 @@ class OrderJournal:
             db.execute("UPDATE orders SET result=?,unresolved=?,updated_at=? WHERE intent_id=?", (
                 json.dumps(result.payload(), ensure_ascii=False), int(unresolved), time.time(), intent.intent_id))
             detail = {"status": result.status, "official": official, "observation": observed,
-                      "verification": verification, "queue": queue or (facts.queued and not official)}
+                      "verification": verification, "queue": queue or (facts.queued and not official),
+                      "queue_observed": bool(queue)}
             if facts.incomplete_history:
                 detail["incomplete_history"] = True
             if official:
@@ -889,7 +1003,9 @@ class OrderJournal:
         placeholders = ",".join("?" for _ in rows)
         metadata = db.execute("""
             SELECT o.intent_id,official.at,official.detail,latest.at,latest.detail,c.checked_at,c.status,
-                   EXISTS(SELECT 1 FROM order_events WHERE intent_id=o.intent_id AND stage=?)
+                   EXISTS(SELECT 1 FROM order_events WHERE intent_id=o.intent_id AND stage=?),
+                   EXISTS(SELECT 1 FROM order_events WHERE intent_id=o.intent_id AND stage=?),
+                   EXISTS(SELECT 1 FROM order_events WHERE intent_id=o.intent_id AND stage='dismissed')
             FROM orders AS o
             LEFT JOIN order_events AS official ON official.sequence=(
                 SELECT sequence FROM order_events INDEXED BY order_events_official_latest
@@ -899,9 +1015,11 @@ class OrderJournal:
                 SELECT sequence FROM order_events WHERE intent_id=o.intent_id AND stage='order_result'
                 ORDER BY sequence DESC LIMIT 1)
             LEFT JOIN order_checks AS c ON c.intent_id=o.intent_id
-            WHERE o.intent_id IN (""" + placeholders + ")", [ARCHIVE_REVIEW, *(row[0] for row in rows)]).fetchall()
-        reviewed = {item[0] for item in metadata if item[-1]}
-        by_id = {item[0]: item[1:-1] for item in metadata}
+            WHERE o.intent_id IN (""" + placeholders + ")", [ARCHIVE_REVIEW, MANUAL_REVIEW, *(row[0] for row in rows)]).fetchall()
+        reviewed = {item[0] for item in metadata if item[-3]}
+        manual_reviewed = {item[0] for item in metadata if item[-2]}
+        has_dismissed = {item[0] for item in metadata if item[-1]}
+        by_id = {item[0]: item[1:-3] for item in metadata}
         with self._checks_guard:
             pending = {row[0]: self._pending_checks.get(row[0]) for row in rows}
         items = []
@@ -914,19 +1032,33 @@ class OrderJournal:
                 item = self._summary((row[0], "{}", "{}", row[3], row[4]), (None,) * 6, None)
                 item.update(history_risks=["原始订单记录不完整，请保全数据并人工核实"])
             item["can_dismiss"] = False
-            if (item["status"] == "dismissed" and row[0] in reviewed and row[0] not in self._risks
-                    and self._scan_state in ("clear", "blocked")):
-                item["archive_reviewed"] = True
-            if row[3] or row[0] in self._risks:
+            item["can_manual_resolve"] = False
+            item["manual_resolve_after"] = None
+            need_facts = bool(row[3] or row[0] in self._risks or row[0] in reviewed or row[0] in manual_reviewed)
+            if need_facts:
                 try:
                     facts = self._facts(db, row[0])
+                    projection = facts.projection() if (row[3] or row[0] in self._risks) else None
+                    effective_status = facts.effective().status if row[3] else None
                 except (ValueError, TypeError, KeyError, AttributeError):
                     item.update(history_risks=["原始订单记录不完整，请保全数据并人工核实"])
                     items.append(item)
                     continue
-                item.update(facts.projection(), official_verified_at=facts.verified_at, order_id=facts.bound or None)
-                if row[3]:
-                    item["status"] = facts.effective().status
+                if not row[3] and row[0] not in self._risks and self._scan_state in ("clear", "blocked"):
+                    if facts.archive_reviewed:
+                        item["archive_reviewed"] = True
+                    if facts.manual_reviewed:
+                        item["manual_reviewed"] = True
+                    if ((facts.archive_reviewed or facts.manual_reviewed or row[0] in has_dismissed)
+                            and item["status"] not in TERMINAL and item["official_status"] not in TERMINAL):
+                        item["status"] = "dismissed"
+                if projection is not None:
+                    item.update(projection, official_verified_at=facts.verified_at, order_id=facts.bound or None)
+                    if effective_status is not None:
+                        item["status"] = effective_status
+            elif (not row[3] and row[0] not in self._risks and self._scan_state in ("clear", "blocked")
+                    and row[0] in has_dismissed and item["status"] not in TERMINAL and item["official_status"] not in TERMINAL):
+                item["status"] = "dismissed"
             items.append(item)
         return items
 
@@ -940,7 +1072,8 @@ class OrderJournal:
         if official_detail is not None:
             official_status = json.loads(official_detail).get("status")
             official_verified_at = official_at
-        elif result.get("status") in OFFICIAL_STATUSES and result.get("order_id") and result.get("evidence", {}).get("matched") is True:
+        elif (result.get("status") in OFFICIAL_STATUSES and result.get("order_id")
+              and isinstance(result.get("evidence"), dict) and result["evidence"].get("matched") is True):
             official_status = result["status"]
         checks = [(check_at, json.loads(check_detail).get("observation", json.loads(check_detail).get("status")))] if check_detail is not None else []
         if stored_at is not None:
@@ -957,7 +1090,7 @@ class OrderJournal:
                 "status": result.get("status", "unknown"), "official_status": official_status,
                 "official_verified_at": official_verified_at, "updated_at": updated_at,
                 "last_checked_at": checked, "last_check_status": check_status, "observing": False,
-                "review": result.get("review", {}), "deadline": intent.get("deadline", ""),
+                "review": result.get("review") if isinstance(result.get("review"), dict) else {}, "deadline": intent.get("deadline", ""),
                 "new_train_windows": intent.get("new_train_windows", []),
                 "recovery_required": bool(unresolved)}
 
@@ -1063,7 +1196,9 @@ class OrderJournal:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             facts = self._facts(db, intent_id)
-            if facts.issues or facts.official != expected or expected not in (PAYMENT, "active", "fulfilled"):
+            if (facts.issues or facts.manual_reviewed or facts.archive_reviewed
+                    or (expected in PROTECTED and not facts.unresolved)
+                    or facts.official != expected or expected not in (PAYMENT, "active", "fulfilled")):
                 return False
             if db.execute("SELECT 1 FROM order_events WHERE run_id=? AND stage='notification_claim' "
                           "AND json_extract(detail,'$.key')=?", (facts.run, key)).fetchone():
@@ -1151,6 +1286,51 @@ class OrderJournal:
         finally:
             lease.close()
 
+    def manual_resolve(self, intent_id, expected_revision=None):
+        """Record explicit in-app user verification to clear a stuck order or historical risk."""
+        lease = self._try_resume_lease()
+        if lease is None:
+            raise RuntimeError("订单正在恢复处理中，请等待任务结束后再操作。")
+        try:
+            with self._ordered_transaction() as db:
+                facts = self._facts(db, intent_id)
+                if not facts.can_manual_resolve:
+                    raise ValueError("当前订单状态暂不支持手动解除，请刷新或等待截止后再核实。")
+                if expected_revision != facts.revision:
+                    raise ValueError(ORDER_CHANGED)
+                previous_status = facts.result.status
+                previous_reason = facts.result.reason
+                if facts.unresolved or facts.result.status not in TERMINAL:
+                    previous = facts.result.payload()
+                    result = OrderResult(
+                        "dismissed",
+                        "用户已在应用内确认人工核实，官方订单状态未改变",
+                        order_id=facts.bound,
+                        evidence=previous.get("evidence", {}) if facts.bound else {},
+                        review=previous.get("review", {}),
+                    )
+                    db.execute(
+                        "UPDATE orders SET result=?,unresolved=0,updated_at=? WHERE intent_id=?",
+                        (json.dumps(result.payload(), ensure_ascii=False), time.time(), intent_id),
+                    )
+                    post = self._facts(db, intent_id)
+                else:
+                    post = facts
+                self._insert_event(db, post.run, intent_id, MANUAL_REVIEW, {
+                    "revision": post.revision,
+                    "order_id": post.bound,
+                    "official_status": post.official,
+                    "previous_status": previous_status,
+                    "previous_reason": previous_reason,
+                    "user_confirmed": True,
+                    "source": "in_app",
+                })
+                if self._facts(db, intent_id).risks():
+                    raise ValueError("人工核实记录校验未通过，保留原风险。")
+        finally:
+            lease.close()
+        self.scan_history()
+
     @staticmethod
     def _unbound_kind(db, intent_id):
         row = db.execute("SELECT json_extract(intent,'$.kind') FROM orders WHERE intent_id=? AND unresolved=1 "
@@ -1166,7 +1346,7 @@ class OrderJournal:
                 return False
             try:
                 with self._ordered_transaction() as db:
-                    db.execute("UPDATE order_events SET stage='resume_released' WHERE stage='resume_claimed'")
+                    db.execute("UPDATE order_events SET stage='resume_released' WHERE stage='resume_claimed' AND intent_id IN (SELECT intent_id FROM orders WHERE unresolved=1)")
                     if not self._unbound_kind(db, intent_id):
                         return False
                     if self._prefill_click_pending(db, intent_id):
@@ -1235,7 +1415,7 @@ class OrderJournal:
                            json.dumps(detail or {}, ensure_ascii=False))).lastrowid
 
     def mark(self, run_id, stage, intent_id="", detail=None):
-        if intent_id and stage in (ARCHIVE_REVIEW, "submitting", "order_result", "dismissed", "resume_claimed", "resume_released"):
+        if intent_id and stage in (ARCHIVE_REVIEW, MANUAL_REVIEW, "submitting", "order_result", "dismissed", "resume_claimed", "resume_released"):
             raise ValueError("请通过订单事务写入此事件")
         with self._ordered_transaction() as db:
             if stage in ATTEMPTS:

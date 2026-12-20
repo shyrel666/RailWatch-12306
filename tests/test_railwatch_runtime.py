@@ -151,7 +151,9 @@ class RailWatchRuntimeTests(unittest.TestCase):
         try:
             for command in dispatched:
                 runtime._dispatch(command, {"intent_id": "id", "order_revision": "rev"}
-                                  if command in ("continueOrder", "dismissOrder") else {})
+                                  if command in ("continueOrder", "dismissOrder", "manualResolveOrder") else {})
+            with self.assertRaisesRegex(ValueError, "仅允许指定待核对意图和版本"):
+                runtime._dispatch("manualResolveOrder", {"intent_id": "id", "order_revision": "rev", "extra": 1})
             with self.assertRaisesRegex(ValueError, "未知命令"):
                 runtime._dispatch("retryRuntime", {})
         finally:

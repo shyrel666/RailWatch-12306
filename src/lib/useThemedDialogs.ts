@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { railwatchApi } from "./railwatchApi";
-import type { ConfirmRequestPayload, UpdateRuntimeState } from "../types";
+import type { ConfirmFact, ConfirmRequestPayload, UpdateRuntimeState } from "../types";
 
 export type ThemedDialogOptions = {
   title: string;
   content: string;
+  facts?: ConfirmFact[];
+  notes?: string[];
   okText: string;
   cancelText: string;
   kind?: "confirm" | "info";
@@ -38,6 +40,8 @@ export function useConfirmationBridge(showDialog: ThemedDialog): void {
     void showDialog({
       title: active.title,
       content: active.message,
+      ...(active.facts?.length ? { facts: active.facts } : {}),
+      ...(active.notes?.length ? { notes: active.notes } : {}),
       okText: active.okText ?? "确认",
       cancelText: active.cancelText ?? "取消",
       ...(active.kind ? { kind: active.kind } : {}),

@@ -239,3 +239,68 @@ test("active observation refreshes check results without a state transition and 
   await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
   expect(runCommand).toHaveBeenCalledTimes(calls);
 });
+
+test("historical risk allows in-app manual verification and manual_reviewed moves to ended", async () => {
+  const risky: OrderHistorySummary = {
+    ...summary, status: "dismissed", recovery_required: false, can_dismiss: false, can_manual_resolve: true,
+    history_risks: ["待支付或生效后缺少可信终态"],
+  };
+  const runCommand = vi.fn(async (command: string) => command === "orderHistory"
+    ? { items: [risky], next_cursor: null, history_scan: { state: "blocked", count: 1 } }
+    : command === "orderDetail" ? { summary: risky, events: [], history_complete: true } : undefined) as CommandRunner;
+  render(<OrderCenterPage runCommand={runCommand} busy={null} />);
+  await userEvent.click(await screen.findByRole("button", { name: "确认已核实" }));
+  expect(runCommand).toHaveBeenCalledWith("manualResolveOrder", { intent_id: risky.intent_id, order_revision: risky.order_revision });
+  await userEvent.click(screen.getByRole("button", { name: "查看时间线" }));
+  const drawer = within(await screen.findByRole("dialog"));
+  await userEvent.click(drawer.getByRole("button", { name: "确认已核实并解除锁定" }));
+  expect(runCommand).toHaveBeenCalledWith("manualResolveOrder", { intent_id: risky.intent_id, order_revision: risky.order_revision });
+
+  cleanup();
+  const resolved: OrderHistorySummary = {
+    ...summary, status: "pending_payment", official_status: "pending_payment", recovery_required: false,
+    manual_reviewed: true, can_dismiss: false, can_manual_resolve: false,
+  };
+  const runResolved = vi.fn(async (command: string) => command === "orderHistory"
+    ? { items: [resolved], next_cursor: null, history_scan: { state: "clear", count: 0 } }
+    : { summary: resolved, events: [], history_complete: true }) as CommandRunner;
+  render(<OrderCenterPage runCommand={runResolved} busy={null} />);
+  const ended = await screen.findByRole("region", { name: /已结束/ });
+  expect(within(ended).getByText("已人工核实")).toBeTruthy();
+  expect(within(ended).queryByRole("button", { name: /继续核对|确认已核实/ })).toBeNull();
+  await userEvent.click(within(ended).getByRole("button", { name: "查看时间线" }));
+  expect(await screen.findByText(/应用内确认人工核实并解除锁定/)).toBeTruthy();
+});
+
+test("time-gated protected orders prioritize browser focus and show when manual resolve unlocks", async () => {
+  const gated: OrderHistorySummary = {
+    ...summary, status: "pending_payment", official_status: "pending_payment",
+    recovery_required: true, can_dismiss: false, can_manual_resolve: false,
+    manual_resolve_after: 1797674034,
+  };
+  const runCommand = vi.fn(async (command: string) => command === "orderHistory"
+    ? { items: [gated], next_cursor: null }
+    : { summary: gated, events: [], history_complete: true }) as CommandRunner;
+  render(<OrderCenterPage runCommand={runCommand} busy={null} />);
+  const card = within(await screen.findByRole("article", { name: /^D21 / }));
+  expect(card.getByRole("button", { name: "切到受控浏览器" }).className).toContain("ant-btn-primary");
+  expect(card.queryByRole("button", { name: "确认已核实" })).toBeNull();
+  expect(card.getByText(/截止后（.*）可手动核实/)).toBeTruthy();
+  await userEvent.click(card.getByRole("button", { name: "查看时间线" }));
+  const drawer = within(await screen.findByRole("dialog"));
+  expect(drawer.getByRole("button", { name: "切到受控浏览器" }).className).toContain("ant-btn-primary");
+});
+
+test("auto-cleared dismissed active order does not claim it can continue review", async () => {
+  const cleared: OrderHistorySummary = {
+    ...summary, status: "dismissed", official_status: "active", recovery_required: false,
+    can_dismiss: false, can_manual_resolve: false,
+  };
+  const runCommand = vi.fn(async (command: string) => command === "orderHistory"
+    ? { items: [cleared], next_cursor: null }
+    : { summary: cleared, events: [], history_complete: true }) as CommandRunner;
+  render(<OrderCenterPage runCommand={runCommand} busy={null} />);
+  await userEvent.click(await screen.findByRole("button", { name: "查看时间线" }));
+  expect(await screen.findByText("上次官网记录为候补已生效")).toBeTruthy();
+  expect(screen.queryByText(/可点击继续核对/)).toBeNull();
+});

@@ -917,7 +917,8 @@ ipcMain.handle("railwatch:command", async (event, command: string, payload: Reco
     await loadInitialRuntimePreferences();
     if (!valid()) return { cancelled: true };
   }
-  if (command === "continueOrder" || command === "dismissOrder") {
+  let orderSummary: Record<string, unknown> | undefined;
+  if (command === "continueOrder" || command === "dismissOrder" || command === "manualResolveOrder") {
     const { intent_id, order_revision } = normalizedPayload;
     const stale = "订单仍受保护或已变化，请刷新后继续核对。";
     if (typeof intent_id !== "string" || !intent_id.trim() || typeof order_revision !== "string" || !order_revision.trim()
@@ -927,9 +928,11 @@ ipcMain.handle("railwatch:command", async (event, command: string, payload: Reco
     const saved = detail?.summary;
     if (saved?.intent_id !== intent_id || saved.order_revision !== order_revision ||
         (command === "dismissOrder" ? saved.can_dismiss !== true :
+          command === "manualResolveOrder" ? saved.can_manual_resolve !== true :
           !saved.recovery_required && !(Array.isArray(saved.history_risks) && saved.history_risks.length))) throw new Error(stale);
+    orderSummary = saved;
   }
-  const confirmation = getCommandConfirmation(command, normalizedPayload, { maintenanceSleep });
+  const confirmation = getCommandConfirmation(command, normalizedPayload, { maintenanceSleep, orderSummary });
   const requestPayload = { ...normalizedPayload };
   if (confirmation) {
     const accepted = await confirmationBridge.request(confirmation);

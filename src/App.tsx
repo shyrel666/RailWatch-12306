@@ -27,6 +27,7 @@ import { railwatchStore, tripFingerprint } from "./store/railwatchStore";
 import { useRailWatchStore } from "./store/useRailWatchStore";
 import type {
   BridgeEvent,
+  ConfirmFact,
   ConfirmationRequest,
   EnvironmentProgress,
   HumanActionPayload,
@@ -63,6 +64,26 @@ function isStatusPayload(value: unknown): value is RailWatchStatus {
 function draftErrorText(error: unknown): string {
   return (error instanceof Error ? error.message : String(error))
     .replace(/^Error invoking remote method ['"]railwatch:command['"]:\s*(?:Error:\s*)?/, "");
+}
+
+export function DialogCopy({ text, facts, notes }: { text: string; facts?: ConfirmFact[]; notes?: string[] }) {
+  if (!facts?.length) {
+    return <div className="dialog-copy">{text}</div>;
+  }
+  const paragraphs = notes?.length ? notes : [];
+  return <div className="dialog-copy is-structured">
+    <dl className="dialog-facts">
+      {facts.map((fact, idx) => (
+        <div key={`${fact.label}-${idx}`}>
+          <dt>{fact.label}</dt>
+          <dd className={fact.tone === "warn" ? "is-warn" : fact.tone === "mono" ? "mono" : undefined}>{fact.value}</dd>
+        </div>
+      ))}
+    </dl>
+    {paragraphs.length ? <div className="dialog-notes">
+      {paragraphs.map((note, idx) => <p key={idx}>{note}</p>)}
+    </div> : null}
+  </div>;
 }
 
 export function RailWatchApp() {
@@ -316,6 +337,8 @@ function RailWatchAppContent({ appearance }: RailWatchAppContentProps) {
           notification.destroy("railwatch-notify");
           void railwatchApi.stopUrgentAlert();
           break;
+        case "historyRiskResolved":
+          break;
         case "labels":
           state.applyRuntimeLabels(event.payload as RuntimeLabelsPatch);
           break;
@@ -327,11 +350,11 @@ function RailWatchAppContent({ appearance }: RailWatchAppContentProps) {
   );
 
   const showThemedDialog = useCallback<ThemedDialog>(
-    ({ title, content, okText, cancelText, kind, danger }) =>
+    ({ title, content, facts, notes, okText, cancelText, kind, danger }) =>
       new Promise<boolean>((resolve) => {
         modal.confirm({
           title,
-          content: <div className="dialog-copy">{content}</div>,
+          content: <DialogCopy text={content} facts={facts} notes={notes} />,
           icon: kind === "info" ? <Info className="dialog-symbol" size={20} /> : danger
             ? <TriangleAlert className="dialog-symbol danger" size={20} /> : <CircleHelp className="dialog-symbol" size={20} />,
           okText,

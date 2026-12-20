@@ -66,6 +66,39 @@ describe("ipcSecurity", () => {
     expect(getCommandConfirmation("startMonitor", { config: { auto_submit: true } })).toMatchObject({ title: "核对本次监控" });
     expect(getCommandConfirmation("startMonitor", { config: { auto_alternate: true } })).toMatchObject({ title: "核对本次监控" });
     expect(getCommandConfirmation("startMonitor", { confirmed: true, config: { auto_submit: false, auto_alternate: false } })).toMatchObject({ title: "核对本次监控" });
+    expect(isRailWatchCommand("manualResolveOrder")).toBe(true);
+    const startPrompt = getCommandConfirmation("startMonitor", { config: { auto_submit: true, auto_alternate: true } });
+    expect(startPrompt?.facts).toBeUndefined();
+    expect(clearPrompt?.facts).toBeUndefined();
+    const manualPrompt = getCommandConfirmation("manualResolveOrder", { intent_id: "i-1", order_revision: "1-abc" }, {
+      orderSummary: {
+        kind: "alternate",
+        date: "2026-12-20", train_code: "G531", from_station: "北京南", to_station: "上海虹桥", seat: "二等座",
+        order_id: "DD0004070170000400",
+        official_status: "pending_payment",
+        official_verified_at: 1797672834,
+        review: { payment_deadline_at: 1797674034 },
+        history_risks: ["待支付或生效后缺少可信终态"],
+      },
+    });
+    expect(manualPrompt).toMatchObject({ title: "确认人工核实并解除锁定", danger: true });
+    expect(manualPrompt?.facts?.map(fact => fact.label)).toEqual(["行程", "单号", "官网状态", "风险"]);
+    expect(manualPrompt?.facts?.find(fact => fact.label === "官网状态")?.value).toContain("候补待支付");
+    expect(manualPrompt?.facts?.find(fact => fact.label === "官网状态")?.value).toContain("支付截止");
+    expect(manualPrompt?.notes?.join("\n")).toContain("不会取消 12306 官网订单");
+    expect(manualPrompt?.message).toContain("G531");
+    expect(manualPrompt?.message).toContain("DD0004070170000400");
+    expect(manualPrompt?.message).toContain("不会取消 12306 官网订单");
+
+    const invalidDatePrompt = getCommandConfirmation("manualResolveOrder", { intent_id: "i-bad", order_revision: "1-abc" }, {
+      orderSummary: {
+        kind: "regular",
+        official_status: "pending_payment",
+        official_verified_at: 1e16,
+        review: { payment_deadline_at: 1e16 },
+      },
+    });
+    expect(invalidDatePrompt?.facts?.find(fact => fact.label === "官网状态")?.value).toBe("待支付");
   });
 
   test("allows the trusted renderer to focus the existing browser without confirmation", () => {

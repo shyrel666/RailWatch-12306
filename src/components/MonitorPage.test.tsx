@@ -449,4 +449,25 @@ describe("MonitorPage", () => {
     render(<MonitorPage busy={null} runCommand={(async () => undefined) as CommandRunner} />);
     expect((screen.getByRole("button", { name: /启动监控/ }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  test("history risk banner links to Order Center and stuck unresolved order offers manual resolve", async () => {
+    const runCommand = vi.fn(async () => undefined) as CommandRunner;
+    railwatchStore.setState({
+      config: { ...defaultConfig, date: todayIso(), auto_submit: true },
+      status: {
+        ...defaultStatus,
+        history_scan: { state: "blocked", count: 2 },
+        order: {
+          status: "unknown", order_revision: "rev-2", recovery_required: true,
+          can_dismiss: false, can_manual_resolve: true,
+          intent: { intent_id: "stuck-1", kind: "regular", train_code: "G7", seat: "一等座", date: todayIso() },
+        },
+      },
+    });
+    render(<MonitorPage busy={null} runCommand={runCommand} />);
+    await userEvent.setup().click(screen.getByRole("button", { name: "已核实，解除锁定" }));
+    expect(runCommand).toHaveBeenCalledWith("manualResolveOrder", { intent_id: "stuck-1", order_revision: "rev-2" }, "已记录人工核实并解除锁定");
+    await userEvent.setup().click(screen.getByRole("button", { name: "前往订单中心" }));
+    expect(railwatchStore.getState().activePage).toBe("订单中心");
+  });
 });

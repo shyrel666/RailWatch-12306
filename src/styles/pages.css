@@ -3188,13 +3188,14 @@ html[data-theme="dark"] .query-filter-field .compact-select { color-scheme: dark
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  justify-content: center;
+  gap: 8px;
   min-width: 0;
   padding: 18px 20px 16px 22px;
   border-left: 2px dotted var(--border-strong);
   border-radius: 0 13px 13px 0;
 }
-.order-ticket.is-attention .order-ticket-stub { background: color-mix(in srgb, var(--warning-soft) 72%, var(--surface)); }
+.order-ticket.is-attention .order-ticket-stub { background: color-mix(in srgb, var(--warning-soft) 38%, var(--surface)); }
 /* Perforation notches: half circles of the page background bite into both edges. */
 .order-ticket-stub::before,
 .order-ticket-stub::after {
@@ -3298,11 +3299,16 @@ html[data-theme="dark"] .query-filter-field .compact-select { color-scheme: dark
 .order-stub-status.wait { color: var(--warning); }
 .order-stub-status.stop { color: var(--danger); }
 .order-stub-status.info { color: var(--accent-text); }
-.order-official { display: grid; gap: 1px; color: var(--text); font-size: 12.5px; line-height: 1.6; overflow-wrap: anywhere; }
-.order-official > span { color: var(--faint); font-size: 11.5px; }
-.order-next-step { display: flex; align-items: flex-start; gap: 6px; color: var(--warning); font-size: 12.5px; font-weight: 600; line-height: 1.6; }
-.order-next-step > svg { margin-top: 3px; }
-.order-ticket-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; padding-top: 6px; }
+.order-official { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.order-next-step { display: flex; align-items: flex-start; gap: 6px; margin: 2px 0 0; color: var(--warning); font-size: 12.5px; font-weight: 500; line-height: 1.55; }
+.order-next-step > svg { margin-top: 3px; flex-shrink: 0; }
+.order-risk-reason { margin: 2px 0 0; color: var(--warning); font-size: 12.5px; font-weight: 500; line-height: 1.55; overflow-wrap: anywhere; }
+.order-resolve-gate { margin: 0; color: var(--faint); font-size: 12px; line-height: 1.5; }
+.order-ticket-actions { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; }
+.order-actions-primary { display: flex; flex-wrap: wrap; gap: 8px; }
+.order-actions-secondary { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; margin-left: -4px; }
+.order-utility-btn.ant-btn { padding-inline: 4px; color: var(--muted); font-size: 12px; }
+.order-utility-btn.ant-btn:hover { color: var(--text) !important; background: color-mix(in srgb, var(--text) 6%, transparent) !important; }
 /* Finished orders: one row each in a single quiet card. */
 /* Rows share the list's columns through subgrid, so trains, routes and statuses line up. */
 .order-row-list {
@@ -3407,8 +3413,75 @@ html[data-theme="dark"] .query-filter-field .compact-select { color-scheme: dark
 .order-detail-status dt { color: var(--muted); }
 .order-detail-status dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
 .order-callout { display: flex; align-items: flex-start; gap: 8px; padding: 9px 12px; border-radius: 10px; background: var(--subtle); color: var(--muted); font-size: 12.5px; line-height: 1.6; overflow-wrap: anywhere; }
-.order-callout > svg { margin-top: 3px; }
-.order-callout.wait { background: var(--warning-soft); color: var(--warning); font-weight: 600; }
+.order-callout > svg { margin-top: 3px; flex-shrink: 0; }
+.order-callout.wait { background: var(--warning-soft); color: var(--warning); font-weight: 500; }
+.order-risk-strip {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 11px 14px 11px 18px;
+  border: 1px solid color-mix(in srgb, var(--warning) 22%, var(--border));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--warning-soft) 36%, var(--surface));
+}
+.order-risk-metric {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding-right: 16px;
+  border-right: 1px solid color-mix(in srgb, var(--warning) 22%, var(--border));
+  color: var(--warning);
+  font-family: var(--font-display);
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.order-risk-metric .lamp.wait { width: 8px; height: 8px; background: var(--warning); }
+.order-risk-copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  min-width: 0;
+}
+.order-risk-copy strong { color: var(--text); font-size: 13.5px; font-weight: 600; line-height: 1.45; }
+.order-risk-copy span { color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.order-risk-link.ant-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding-inline: 8px;
+  color: var(--warning);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.order-risk-link.ant-btn:hover {
+  color: var(--warning) !important;
+  background: color-mix(in srgb, var(--warning) 10%, transparent) !important;
+}
+.order-callout-card {
+  display: grid;
+  gap: 3px;
+  padding: 11px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--subtle);
+}
+.order-callout-card.wait {
+  border-color: color-mix(in srgb, var(--warning) 22%, var(--border));
+  background: color-mix(in srgb, var(--warning-soft) 36%, var(--surface));
+}
+.order-callout-card strong { color: var(--warning); font-size: 13px; font-weight: 600; line-height: 1.45; }
+.order-callout-card p { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.55; }
+@media (max-width: 720px) {
+  .order-risk-strip { flex-wrap: wrap; gap: 10px 14px; }
+  .order-risk-link.ant-btn { margin-left: auto; }
+}
 .order-detail-block > h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; font-size: 13px; }
 .order-detail-block > h3 small { color: var(--faint); font-size: 11.5px; font-weight: 400; }
 .order-detail .alternate-review { grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr)); gap: 8px 16px; margin: 0; }

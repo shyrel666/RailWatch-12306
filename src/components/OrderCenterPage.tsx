@@ -2,7 +2,7 @@ import { AlternateReview } from "./AlternateReview";
 import { PaymentMeta } from "./PaymentMeta";
 import { useEffect, useState, type ReactNode } from "react";
 import { Button, Drawer, Select } from "antd";
-import { ArrowRight, ChevronRight, History, Info, ListFilter, ReceiptText, RefreshCw, SearchX } from "lucide-react";
+import { ArrowRight, ChevronRight, ExternalLink, History, Info, ListFilter, ReceiptText, RefreshCw, SearchX } from "lucide-react";
 import type { AlternateChoice, OrderHistoryDetail, OrderHistoryPage, OrderHistorySummary, OrderTimelineEvent } from "../types";
 import { getTripDateStatus, useBeijingToday } from "../lib/tripDate";
 import { useRailWatchStore } from "../store/useRailWatchStore";
@@ -52,8 +52,11 @@ function time(value: number | null) {
 }
 
 function shortTime(value: number | null) {
-  return value === null ? "未记录" : new Intl.DateTimeFormat("zh-CN", { ...shanghai,
-    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(value * 1000));
+  if (value === null || !Number.isFinite(value)) return "未记录";
+  const date = new Date(value * 1000);
+  if (Number.isNaN(date.getTime())) return "未记录";
+  return new Intl.DateTimeFormat("zh-CN", { ...shanghai,
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(date);
 }
 
 function clockTime(value: number) {
@@ -87,11 +90,19 @@ function statusLabel(status: string, kind?: OrderHistorySummary["kind"]) {
 const kindLabel = (item: OrderHistorySummary) => item.kind === "alternate" ? "候补订单" : "普通订单";
 
 function officialSummary(item: OrderHistorySummary, short = false) {
+  if (item.manual_reviewed) return item.official_status
+    ? `上次官网记录为${statusLabel(item.official_status, item.kind)}，已由用户人工核实`
+    : "尚无匹配的官方状态证据，已由用户人工核实";
   if (item.archive_reviewed && item.official_status) return `上次官网记录为${statusLabel(item.official_status, item.kind)}，未更新官网状态`;
   if (!item.official_status) return "尚无匹配的官方状态证据";
-  if (item.official_status === "active") return item.observing
-    ? "候补已生效；正在持续核对兑现状态"
-    : "候补已生效；当前未持续核对，可点击继续核对";
+  if (item.official_status === "active") {
+    if (item.status === "dismissed" && !item.recovery_required && !item.history_risks?.length) {
+      return "上次官网记录为候补已生效";
+    }
+    return item.observing
+      ? "候补已生效；正在持续核对兑现状态"
+      : "候补已生效；当前未持续核对，可点击继续核对";
+  }
   return `${statusLabel(item.official_status, item.kind)} · 核对于 ${short ? shortTime(item.official_verified_at) : time(item.official_verified_at)}`;
 }
 
@@ -102,8 +113,9 @@ const pendingPayment = (item: OrderHistorySummary) =>
 // official status is newer evidence than an unresolved local result, and a
 // dismissed record only keeps its last official observation, which may be stale.
 function nextStep(item: OrderHistorySummary): string | null {
-  if (item.history_risks?.length) return `本地意图 ${item.intent_id} · ${item.history_risks.join("、")}。请打开官网订单详情后继续核对。`;
-  if (item.status === "dismissed" || (item.official_status && finalOfficial.has(item.official_status))) return null;
+  if (item.history_risks?.length) return "请打开官网核对状态，或确认已结束后手动解除";
+  if (item.archive_reviewed || item.manual_reviewed || item.status === "dismissed"
+      || (item.official_status && finalOfficial.has(item.official_status))) return null;
   if (pendingPayment(item)) return item.kind === "alternate"
     ? "请立即在 12306 官方页面完成预付款，支付后候补才生效" : "请尽快在 12306 官方页面完成支付";
   if (item.status === "verification") return "请在官方页面完成核验";
@@ -113,7 +125,8 @@ function nextStep(item: OrderHistorySummary): string | null {
 
 function orderGroup(item: OrderHistorySummary): Group {
   if (nextStep(item)) return "attention";
-  if (!item.observing && (terminal.has(item.status) || (item.official_status && finalOfficial.has(item.official_status)))) return "ended";
+  if (!item.observing && (item.archive_reviewed || item.manual_reviewed || terminal.has(item.status)
+      || (item.official_status && finalOfficial.has(item.official_status)))) return "ended";
   return "active";
 }
 
@@ -199,8 +212,15 @@ function OrderTicket({ item, group, actions, today }: { item: OrderHistorySummar
       <strong className={"order-stub-status " + tone}>
         <i className={"lamp" + (item.observing ? " live" : "")} aria-hidden="true" />{statusLabel(item.status, item.kind)}
       </strong>
-      <p className="order-official"><span>官方状态</span>{officialSummary(item, true)}</p>
-      {step ? <p className="order-next-step"><ArrowRight size={14} aria-hidden="true" />{step}</p> : null}
+      <p className="order-official">{officialSummary(item, true)}</p>
+      {item.history_risks?.length
+        ? <p className="order-risk-reason">{item.history_risks.join(" · ")}</p>
+        : step ? <p className="order-next-step"><ArrowRight size={14} aria-hidden="true" />{step}</p> : null}
+      {!item.can_manual_resolve && item.manual_resolve_after != null && (item.recovery_required || item.history_risks?.length) ? (() => {
+        const gateText = shortTime(item.manual_resolve_after);
+        const prefix = item.official_status === "active" ? "乘车日结束后" : "截止后";
+        return gateText !== "未记录" ? <p className="order-resolve-gate">{prefix}（{gateText}）可手动核实</p> : null;
+      })() : null}
       <div className="order-ticket-actions">{actions}</div>
     </div>
   </article>;
@@ -209,6 +229,8 @@ function OrderTicket({ item, group, actions, today }: { item: OrderHistorySummar
 function OrderRow({ item, actions }: { item: OrderHistorySummary; actions: ReactNode }) {
   const status = settledStatus(item);
   const official = status === item.official_status;
+  const badgeLabel = item.manual_reviewed ? "已人工核实" : item.archive_reviewed ? "已人工复核" : statusLabel(status, item.kind);
+  const badgeTone = item.archive_reviewed || item.manual_reviewed ? "neutral" : (statusTones[status] ?? "neutral");
   return <article className="order-history-item order-row" aria-label={`${item.train_code} ${item.from_station}至${item.to_station}`}>
     <strong className="order-train">{item.train_code}</strong>
     <span className="order-row-route" title={`${item.from_station} → ${item.to_station}`}>{item.from_station} → {item.to_station}</span>
@@ -219,7 +241,7 @@ function OrderRow({ item, actions }: { item: OrderHistorySummary; actions: React
       {item.order_id ? <span className="mono">{item.order_id}</span> : null}
     </span>
     <span className="order-row-status">
-      <span className={"order-status-text " + (statusTones[status] ?? "neutral")}><i className="lamp" aria-hidden="true" />{item.archive_reviewed ? "已人工复核" : statusLabel(status, item.kind)}</span>
+      <span className={"order-status-text " + badgeTone}><i className="lamp" aria-hidden="true" />{badgeLabel}</span>
       <small>{official ? `官方确认${item.official_verified_at === null ? "" : ` · ${shortTime(item.official_verified_at)}`}`
         : `本地记录 · ${shortTime(item.updated_at)}`}</small>
     </span>
@@ -333,19 +355,43 @@ export function OrderCenterPage({ runCommand, busy }: { runCommand: CommandRunne
   const filterBy = (value: string | null) => { setStatusFilter(value); setCursor(null); };
   const canReview = (item: OrderHistorySummary) => !failed && !loading && (item.recovery_required || Boolean(item.history_risks?.length))
     && item.intent_id && item.order_revision && !monitoring && !stopping && !pending && activity?.state !== "busy";
+  const canManualResolve = (item: OrderHistorySummary) => !failed && !loading && item.can_manual_resolve === true
+    && Boolean(item.intent_id && item.order_revision) && !item.observing && !monitoring && !stopping && !pending && activity?.state !== "busy";
   const target = (item: OrderHistorySummary) => ({ intent_id: item.intent_id, order_revision: item.order_revision });
-  const focusBrowserAction = <Button size="small" loading={busy === "focusBrowser"}
+  const focusBrowserAction = (mode: "subtle" | "default" | "primary" = "default") => <Button size="small"
+    type={mode === "subtle" ? "text" : mode}
+    className={mode === "subtle" ? "order-utility-btn" : undefined}
+    icon={mode === "subtle" ? <ExternalLink size={13} aria-hidden="true" /> : undefined}
+    loading={busy === "focusBrowser"}
     onClick={() => void runCommand("focusBrowser")}>切到受控浏览器</Button>;
 
-  const cardActions = (item: OrderHistorySummary, compact = false) => <>
-    {nextStep(item) ? focusBrowserAction : null}
-    {item.observing ? <Button size="small" loading={pending === "stop:" + item.intent_id}
-      onClick={() => perform("stop:" + item.intent_id, "stopMonitor")}>停止本地核对</Button> : null}
-    {canReview(item) ? <Button size="small" type="primary" loading={pending === "continue:" + item.intent_id}
-      onClick={() => perform("continue:" + item.intent_id, "continueOrder", target(item))}>继续核对</Button> : null}
-    <Button size="small" type={compact ? "text" : "default"} icon={<History size={13} aria-hidden="true" />}
-      onClick={() => setOpenId(item.intent_id)}>查看时间线</Button>
-  </>;
+  const isLiveProtected = (item: OrderHistorySummary) => Boolean(item.recovery_required)
+    && !item.history_risks?.length && (pendingPayment(item) || item.official_status === "active");
+
+  const cardActions = (item: OrderHistorySummary, compact = false) => {
+    if (compact) {
+      return <Button size="small" type="text" icon={<History size={13} aria-hidden="true" />}
+        onClick={() => setOpenId(item.intent_id)}>查看时间线</Button>;
+    }
+    const liveProtected = isLiveProtected(item);
+    const showPrimary = liveProtected || item.observing || canReview(item) || canManualResolve(item);
+    return <>
+      {showPrimary ? <div className="order-actions-primary">
+        {liveProtected ? focusBrowserAction("primary") : null}
+        {canReview(item) ? <Button size="small" type={liveProtected ? "default" : "primary"} loading={pending === "continue:" + item.intent_id}
+          onClick={() => perform("continue:" + item.intent_id, "continueOrder", target(item))}>继续核对</Button> : null}
+        {item.observing ? <Button size="small" loading={pending === "stop:" + item.intent_id}
+          onClick={() => perform("stop:" + item.intent_id, "stopMonitor")}>停止本地核对</Button> : null}
+        {canManualResolve(item) ? <Button size="small" loading={pending === "resolve:" + item.intent_id}
+          onClick={() => perform("resolve:" + item.intent_id, "manualResolveOrder", target(item))}>确认已核实</Button> : null}
+      </div> : null}
+      <div className="order-actions-secondary">
+        {!liveProtected && nextStep(item) ? focusBrowserAction("subtle") : null}
+        <Button size="small" type="text" className="order-utility-btn" icon={<History size={13} aria-hidden="true" />}
+          onClick={() => setOpenId(item.intent_id)}>查看时间线</Button>
+      </div>
+    </>;
+  };
 
   const grouped = groups.map(group => ({ ...group, items: page.items.filter(item => orderGroup(item) === group.id) }))
     .filter(group => group.items.length);
@@ -359,14 +405,26 @@ export function OrderCenterPage({ runCommand, busy }: { runCommand: CommandRunne
   const summary = latestSummary ?? openedSummary;
   const samePermission = summary && page.items.some(item => item.intent_id === summary.intent_id
     && item.order_revision === summary.order_revision && item.can_dismiss === true);
+  const sameManualPermission = summary && page.items.some(item => item.intent_id === summary.intent_id
+    && item.order_revision === summary.order_revision && item.can_manual_resolve === true);
   const detailStep = summary ? nextStep(summary) : null;
 
   const historyScan = page.history_scan ?? scan;
   return <div className="order-center">
-    {historyScan && historyScan.state !== "clear" ? <p role="alert" className="order-callout wait">
-      历史订单检查{historyScan.count === null ? "未完成" : `发现 ${historyScan.count} 项风险`}。新交易、常规安装与清除已暂停。请保全数据并逐项核对。无当前未决时可使用保留数据的应用内更新。超过查询期的错归档请保留同单终态凭证，退出应用后按独立人工复核流程处理。
-      <Button size="small" onClick={() => filterBy("history_risk")}>查看历史风险</Button>
-    </p> : null}
+    {historyScan && historyScan.state !== "clear" ? <div role="alert" className="order-risk-strip">
+      <span className="order-risk-metric" aria-hidden="true">
+        {historyScan.count === null ? <i className="lamp wait" /> : historyScan.count}
+      </span>
+      <div className="order-risk-copy">
+        <strong>{historyScan.count === null ? "历史订单检查未完成" : "历史订单待核实"}</strong>
+        <span>自动交易已暂停，余票查询正常</span>
+      </div>
+      <Button type="text" size="small" className="order-risk-link"
+        onClick={() => filterBy(statusFilter === "history_risk" ? null : "history_risk")}>
+        {statusFilter === "history_risk" ? "查看全部订单" : "查看历史风险"}
+        <ChevronRight size={14} aria-hidden="true" />
+      </Button>
+    </div> : null}
     <header className="order-toolbar">
       <p className="order-summary" aria-live="polite">
         {loading ? "正在读取…" : hasCurrentPage && page.items.length ? <><span><strong>{page.items.length}</strong> 条订单</span>
@@ -415,21 +473,29 @@ export function OrderCenterPage({ runCommand, busy }: { runCommand: CommandRunne
           <span>{summary.from_station} → {summary.to_station}</span></span>
         <StatusBadge status={summary.status} kind={summary.kind} />
       </span> : null}
-      footer={summary && (detailStep || canReview(summary)) ? <div className="order-drawer-actions">
-        {detailStep ? focusBrowserAction : null}
-        {canReview(summary) ? <Button type="primary" loading={pending === "continue:" + summary.intent_id}
-          onClick={() => perform("continue:" + summary.intent_id, "continueOrder", target(summary))}>继续核对</Button>
-          : null}
-        {canReview(summary) && samePermission && summary.can_dismiss === true ? <Button loading={pending === "dismiss:" + summary.intent_id}
-          onClick={() => perform("dismiss:" + summary.intent_id, "dismissOrder", target(summary))}>
-          结束本地核对（不取消官方订单）</Button> : null}
-      </div> : null}
+      footer={summary && (detailStep || isLiveProtected(summary) || canReview(summary) || canManualResolve(summary)) ? (() => {
+        const liveProtected = isLiveProtected(summary);
+        return <div className="order-drawer-actions">
+          {liveProtected ? focusBrowserAction("primary") : null}
+          {canReview(summary) ? <Button type={liveProtected ? "default" : "primary"} loading={pending === "continue:" + summary.intent_id}
+            onClick={() => perform("continue:" + summary.intent_id, "continueOrder", target(summary))}>继续核对</Button>
+            : null}
+          {canReview(summary) && samePermission && summary.can_dismiss === true ? <Button loading={pending === "dismiss:" + summary.intent_id}
+            onClick={() => perform("dismiss:" + summary.intent_id, "dismissOrder", target(summary))}>
+            结束本地核对（不取消官方订单）</Button> : null}
+          {canManualResolve(summary) && sameManualPermission && summary.can_manual_resolve === true ? <Button loading={pending === "resolve:" + summary.intent_id}
+            onClick={() => perform("resolve:" + summary.intent_id, "manualResolveOrder", target(summary))}>
+            确认已核实并解除锁定</Button> : null}
+          {detailStep && !liveProtected ? focusBrowserAction("default") : null}
+        </div>;
+      })() : null}
     >
       {detail && summary ? <section className="order-detail" aria-label="订单时间线">
         <p className="order-detail-meta">
           <span className="order-date" title={summary.date}>{tripDate(summary.date)}</span>
           <span>{kindLabel(summary)}</span><span>{summary.seat}</span>
           {summary.order_id ? <span>单号 <span className="mono">{summary.order_id}</span></span> : <span>尚未取得官方单号</span>}
+          <span title={summary.intent_id}>意图 <span className="mono">{summary.intent_id.slice(0, 8)}</span></span>
         </p>
         <dl className="order-detail-status">
           <div><dt>本地结果</dt><dd>{statusLabel(summary.status, summary.kind)}</dd></div>
@@ -437,15 +503,21 @@ export function OrderCenterPage({ runCommand, busy }: { runCommand: CommandRunne
           <div><dt>最近核对</dt><dd>{time(summary.last_checked_at)} · {summary.observing ? "本地观察中" : "当前未观察"}
             {summary.last_check_status ? ` · ${checkResult(summary.last_check_status)}` : ""}</dd></div>
         </dl>
-        {detailStep ? <p className="order-callout wait"><ArrowRight size={14} aria-hidden="true" />{detailStep}</p> : null}
+        {summary.history_risks?.length ? <div className="order-callout-card wait">
+          <strong>{summary.history_risks.join(" · ")}</strong>
+          <p>在 12306 订单详情继续核对，或确认已结束后手动解除锁定。</p>
+        </div> : detailStep ? <p className="order-callout wait"><ArrowRight size={14} aria-hidden="true" />{detailStep}</p> : null}
+        {!summary.can_manual_resolve && summary.manual_resolve_after != null && (summary.recovery_required || summary.history_risks?.length)
+          ? <p className="order-callout"><Info size={14} aria-hidden="true" />当前订单仍在保护期内，{time(summary.manual_resolve_after)} 截止后如仍无法从官网核对，可在此手动核实。</p> : null}
         <PaymentMeta review={summary.review} pendingPayment={Boolean(detailStep) && pendingPayment(summary)} />
         {summary.kind === "alternate" ? <div className="order-detail-block">
           <h3>候补条件</h3>
           <AlternateReview review={summary.review} deadline={summary.deadline} windows={summary.new_train_windows} />
         </div> : null}
         {summary.review?.deadline_reselection ? <p className="order-callout">核对不会更改截止时间。解除风险后请回到行程设置修改并重新授权。</p> : null}
-        {summary.status === "dismissed" ? <p className="order-callout"><Info size={14} aria-hidden="true" />
-          {summary.archive_reviewed ? "已凭独立终态凭证人工复核，原官网记录已保留。" :
+        {summary.status === "dismissed" || summary.archive_reviewed || summary.manual_reviewed ? <p className="order-callout"><Info size={14} aria-hidden="true" />
+          {summary.manual_reviewed ? "已由用户在应用内确认人工核实并解除锁定，原官网记录已保留。官网订单不会因此取消。" :
+            summary.archive_reviewed ? "已凭独立终态凭证人工复核，原官网记录已保留。" :
             summary.history_risks?.length ? "该记录曾被本地归档，官网订单风险仍未解除。" : "已结束本地核对。官网订单不会因此取消。"}</p> : null}
         {!detail.history_complete ? <p className="order-callout" role="status"><Info size={14} aria-hidden="true" />历史事件不完整；缺失的时间不会推测补齐。</p> : null}
         {detail.events_truncated ? <p className="order-callout" role="status"><Info size={14} aria-hidden="true" />仅显示最近 500 条事件，更早记录仍保存在本地。</p> : null}

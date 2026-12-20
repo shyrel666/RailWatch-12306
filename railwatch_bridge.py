@@ -96,7 +96,7 @@ from railwatch_time import (
     resolve_optional_beijing_timestamp,
     resolve_sale_timestamp,
 )
-from railwatch_orders import OrderJournal, OrderIntent, OrderResult, STAGES
+from railwatch_orders import OrderJournal, OrderIntent, OrderResult, STAGES, TERMINAL
 from railwatch_order_page import OrderPage
 from railwatch_prefill import PrefillAdapter, PrefillFallback, prefill_eligible_reason
 from railwatch_trip_check import account_identity, describe_trip, read_existing_orders, trip_conflicts
@@ -1644,8 +1644,8 @@ class RailWatchBridge:
 
     @staticmethod
     def _permissions(target):
-        return {key: target[key] for key in ("order_revision", "can_dismiss", "official_status",
-                                           "last_observation", "verification", "history_risks")}
+        return {key: target[key] for key in ("order_revision", "can_dismiss", "can_manual_resolve", "manual_resolve_after",
+                                           "official_status", "last_observation", "verification", "history_risks")}
 
     def dismiss_order(self, intent_id: str, confirmed: bool = False, *, order_revision=None) -> dict:
         with self._task_lock:
@@ -1670,9 +1670,67 @@ class RailWatchBridge:
             self.emit("orderDismissed", {"intent_id": intent_id})
             return result
 
+    def manual_resolve_order(self, intent_id: str, confirmed: bool = False, *, order_revision=None) -> dict:
+        with self._task_lock:
+            if self._admission_closed or self._release_unknown or self.is_monitoring or self._browser_busy:
+                raise RuntimeError("请等待当前监控或浏览器任务退出后再人工核实。")
+            target = self.order_journal.review_target(intent_id)
+            if not target or not target.get("can_manual_resolve") or target["order_revision"] != order_revision:
+                raise ValueError("ORDER_INTENT_CHANGED：订单状态已变化，请刷新。")
+            if confirmed is not True:
+                return {
+                    "requires_confirmation": True,
+                    "title": "确认人工核实并解除锁定",
+                    "message": "此操作不会取消 12306 官网订单，也不会修改官网状态，仅记录一次本地人工核实并保留全部原始记录。请确认已在 12306 官网核实该记录不存在待支付或进行中的重复订单。是否继续？",
+                }
+            was_unresolved = bool(target["unresolved"])
+            self.order_journal.manual_resolve(intent_id, order_revision)
+            scan = self.order_journal.history_scan
+            has_live = self.order_journal.pending() is not None
+            if was_unresolved:
+                self._task = None
+                self.state = replace(
+                    self.state,
+                    order={},
+                    task={},
+                    human_action={},
+                    monitoring=False,
+                    history_scan=scan,
+                    phase=AppPhase.QUERY_READY,
+                    risk_level="notice",
+                    error_message="",
+                    status_message="已记录人工核实并解除当前订单锁定",
+                )
+            else:
+                clear = scan.get("state") == "clear"
+                remaining = scan.get("count")
+                status_msg = ("历史订单风险已全部核实解除" if clear
+                              else f"已人工核实 1 条历史订单，剩余 {remaining} 项待核实"
+                              if isinstance(remaining, int) else "已人工核实 1 条历史订单，历史风险检查待刷新")
+                self.state = replace(
+                    self.state,
+                    history_scan=scan,
+                    human_action={} if (clear and not has_live) else self.state.human_action,
+                    status_message=status_msg,
+                )
+            self.log(f"已记录本地人工核实并解除意图 {intent_id} 的锁定（不取消官网订单）。", "INFO")
+            result = self.emit_state()
+            if was_unresolved:
+                self.emit("orderDismissed", {"intent_id": intent_id, "manual_resolved": True})
+            elif scan.get("state") == "clear" and not has_live:
+                self.emit("orderDismissed", {"intent_id": intent_id, "manual_resolved": True})
+            else:
+                self.emit("historyRiskResolved", {"intent_id": intent_id, "history_scan": scan})
+            return result
+
     def order_history(self, limit: int = 20, cursor: Optional[str] = None, status: Optional[str] = None) -> dict:
-        if self.order_journal.history_scan["state"] == "failed":
+        if self.order_journal.history_scan["state"] in ("failed", "blocked"):
             self.order_journal.scan_history()
+        with self._task_lock:
+            current_scan = self.order_journal.history_scan
+            if current_scan["state"] != "pending" and current_scan != self.state.history_scan:
+                self.state = replace(self.state, history_scan=current_scan)
+                self.emit_state()
         page = (self.order_journal.risk_page(limit, cursor) if status == "history_risk" else
                 self.order_journal.history_page(limit=limit, cursor=cursor, status=status))
         page["history_scan"] = self.order_journal.history_scan
@@ -1724,18 +1782,43 @@ class RailWatchBridge:
                     return
                 known_id = pending["result"].get("order_id", "")
                 with guard_browser(driver, task, lambda: self._transition(task), call_lock=self._driver_call_lock):
-                    # Only the current visible page. No navigation, focus change,
-                    # form editor, signing capability or transaction callbacks.
-                    read = OrderPage(driver, task.cancel.is_set).result
-                    observed = read(intent, submitted=True, known_id=known_id)
+                    # Only the current visible page (plus read-only waitlist detail modal
+                    # when collapsed). No navigation, form editor, signing or trading callbacks.
+                    page = OrderPage(driver, task.cancel.is_set)
+                    observed = page.result(intent, submitted=True, known_id=known_id)
+                    if (intent.kind == "alternate" and observed.status == "unknown"
+                            and isinstance(OrderPage, type) and isinstance(page, OrderPage)):
+                        snap = page.snapshot()
+                        orders = snap.get("orders") or []
+                        if any(r.get("detail_button") or (intent.new_train_windows and r.get("new_train_accepted")) for r in orders):
+                            observed = page._result_with_alternate_details(
+                                snap, intent, submitted=True, known_id=known_id
+                            )
                     result = self.order_journal.record(intent, observed, expected_revision=pending["order_revision"])
                     if self._task is not task:
                         return
                     if not pending["unresolved"]:
-                        self.state = replace(self.state, history_scan=self.order_journal.history_scan)
+                        scan = self.order_journal.history_scan
+                        self.state = replace(self.state, history_scan=scan)
                         self.emit_state()
                         if self.order_journal.history_detail(intent.intent_id)["summary"].get("history_risks"):
-                            self._handle_human_action({"message": "历史风险仍未解除，请保全数据并人工核实。"})
+                            reason = (observed.reason or "未在当前官网页面读到匹配的订单终态").rstrip("。")
+                            hint = ("请先在受控浏览器登录 12306 并切换到对应订单页"
+                                    "（候补单请看「待支付 / 待兑现 / 已处理订单」，普通单请看「未完成 / 未出行 / 历史订单」）后再点「继续核对」；"
+                                    "若官网已无该订单或确认已结束，可在订单中心点击「确认已核实」手动解除风险。")
+                            self._handle_human_action({"message": f"{reason}。{hint}"})
+                        else:
+                            if observed.status in TERMINAL and result.status == observed.status:
+                                self.log(f"历史订单意图 {intent.intent_id} 已根据官网终态完成核对并解除风险。", "SUCCESS")
+                            else:
+                                self.log(f"历史订单意图 {intent.intent_id} 风险已按当前记录状态解除。", "INFO")
+                            has_live = self.order_journal.pending() is not None
+                            if scan.get("state") == "clear" and not has_live:
+                                self.state = replace(self.state, human_action={}, status_message="历史订单风险已全部核实解除")
+                                self.emit_state()
+                                self.emit("orderDismissed", {"intent_id": intent.intent_id})
+                            else:
+                                self.emit("historyRiskResolved", {"intent_id": intent.intent_id, "history_scan": scan})
                         return
                     self._handle_order(intent, result, notify=result.status != pending["official_status"])
                     if observed.status in ("unknown", "verification") or observed.status != result.status:

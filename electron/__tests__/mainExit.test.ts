@@ -457,10 +457,25 @@ test("review requires the displayed intent and revision and cannot carry any tra
     await expect(invoke("continueOrder", invalid)).rejects.toThrow("请刷新");
   }
   await expect(invoke("dismissOrder", target)).rejects.toThrow("请刷新");
+  await expect(invoke("manualResolveOrder", target)).rejects.toThrow("请刷新");
   expect(harness.confirmDialog).not.toHaveBeenCalled();
   expect(harness.request.mock.calls.every(([name]) => name === "orderDetail")).toBe(true);
   await invoke("continueOrder", target);
   expect(harness.request.mock.calls.at(-1)?.slice(0, 2)).toEqual(["continueOrder", target]);
+
+  harness.request.mockImplementation(async command => command === "orderDetail"
+    ? { summary: { ...target, can_dismiss: false, can_manual_resolve: true, order_id: "DD123", history_risks: ["待支付或生效后缺少可信终态"] } } : {});
+  for (const invalid of [{ ...target, confirmed: true }, { ...target, order_revision: "old" }]) {
+    await expect(invoke("manualResolveOrder", invalid)).rejects.toThrow("请刷新");
+  }
+  harness.confirmDialog.mockResolvedValueOnce(true);
+  await invoke("manualResolveOrder", target);
+  expect(harness.confirmDialog).toHaveBeenCalledWith(expect.objectContaining({
+    title: "确认人工核实并解除锁定",
+    danger: true,
+    message: expect.stringContaining("DD123"),
+  }));
+  expect(harness.request.mock.calls.at(-1)?.slice(0, 2)).toEqual(["manualResolveOrder", { ...target, confirmed: true }]);
 });
 
 test("tray stop revokes a pending summary without dismissing a rehearsal prompt", async () => {

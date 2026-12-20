@@ -367,7 +367,31 @@ em {
 }
 .railwatch-dialog .ant-modal-confirm-title,
 .railwatch-dialog .ant-modal-title { color: var(--text); font-size: 16px; }
-.dialog-copy { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); font-size: 13px; line-height: 1.8; max-height: 55vh; overflow-y: auto; }
+.dialog-copy { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); font-size: 13px; line-height: 1.75; max-height: 55vh; overflow-y: auto; }
+.dialog-copy.is-structured { display: grid; gap: 14px; white-space: normal; padding-top: 6px; }
+.dialog-facts {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--subtle);
+}
+.dialog-facts > div {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 14px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.dialog-facts dt { color: var(--faint); font-size: 12px; white-space: nowrap; }
+.dialog-facts dd { margin: 0; color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
+.dialog-facts dd.is-warn { color: var(--warning); }
+.dialog-notes { display: grid; gap: 6px; }
+.dialog-notes p { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.65; }
+.dialog-notes p:last-child { color: var(--text); }
 .dialog-symbol { color: var(--accent-text); margin: 2px 12px 0 0; }
 .dialog-symbol.danger, .dialog-error { color: var(--danger); }
 .dialog-title { display: inline-flex; align-items: center; gap: 10px; }

@@ -25,7 +25,7 @@ WRITE_COMMANDS = frozenset({
     "saveConfig", "saveTripDraft", "savePreferences", "saveTrainFavorites", "saveTripPreset",
     "deleteTripPreset", "importTripBundle", "addSaleReminder", "removeSaleReminder",
     "searchStations", "refreshStations", "downloadChromeDriver", "runReview",
-    "clearRehearsalHistory", "dismissOrder", "clearLog", "exportLog",
+    "clearRehearsalHistory", "dismissOrder", "manualResolveOrder", "clearLog", "exportLog",
 })
 MAINTENANCE_COMMANDS = frozenset({
     "clearLocalData", "prepareShutdown", "closeBrowser", "analyzeQuery", "openLogin", "checkLogin",
@@ -296,9 +296,9 @@ class RailWatchRuntime:
         return self.bridge.get_runtime_info(**kwargs) if kwargs else self.bridge.get_runtime_info()
 
     def _dispatch(self, command: str, payload: dict, seq=None):
-        if command in ("continueOrder", "dismissOrder"):
+        if command in ("continueOrder", "dismissOrder", "manualResolveOrder"):
             allowed = {"intent_id", "order_revision"}
-            if command == "dismissOrder":
+            if command in ("dismissOrder", "manualResolveOrder"):
                 allowed.add("confirmed")
             if set(payload) - allowed or any(not isinstance(payload.get(key), str) or not payload[key].strip()
                                              for key in ("intent_id", "order_revision")):
@@ -349,6 +349,7 @@ class RailWatchRuntime:
             "orderHistory": lambda: self.bridge.order_history(payload.get("limit", 20), payload.get("cursor"), payload.get("status")),
             "orderDetail": lambda: self.bridge.order_detail(payload.get("intent_id")),
             "dismissOrder": lambda: self.bridge.dismiss_order(payload["intent_id"], order_revision=payload["order_revision"], confirmed=payload.get("confirmed") is True),
+            "manualResolveOrder": lambda: self.bridge.manual_resolve_order(payload["intent_id"], order_revision=payload["order_revision"], confirmed=payload.get("confirmed") is True),
             "systemResumed": lambda: self.bridge.system_resumed(),
             "stopMonitor": lambda: self.bridge.stop_monitor(through=seq),
             "taskActivity": lambda: self.bridge.task_activity(),

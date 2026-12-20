@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { ConfirmationPrompt } from "./confirmationBridge";
+import type { ConfirmationFact, ConfirmationPrompt } from "./confirmationBridge";
 
 export const RAILWATCH_COMMANDS = [
   "retryRuntime",
@@ -43,6 +43,7 @@ export const RAILWATCH_COMMANDS = [
   "orderHistory",
   "orderDetail",
   "dismissOrder",
+  "manualResolveOrder",
   "closeBrowser",
   "clearLocalData",
   "exportLog",
@@ -108,7 +109,7 @@ export function isAllowedExternalUrl(value: unknown): value is string {
 }
 
 export function getCommandConfirmation(command: RailWatchCommandName, payload: Record<string, unknown>,
-  options?: { maintenanceSleep?: boolean }): ConfirmationPrompt | null {
+  options?: { maintenanceSleep?: boolean; orderSummary?: Record<string, unknown> }): ConfirmationPrompt | null {
   if (command === "clearRehearsalHistory") {
     return { title: "清除彩排记录", message: "清除全部本地彩排报告及其预测数据？清除后无法恢复，订单和实战复盘记录会保留。" };
   }
@@ -122,6 +123,71 @@ export function getCommandConfirmation(command: RailWatchCommandName, payload: R
     return {
       title: "结束本次核对",
       message: `结束意图 ${payload.intent_id} 的本地核对并保留历史。此操作不会取消12306订单，请先在官网核实。是否继续？`,
+    };
+  }
+  if (command === "manualResolveOrder") {
+    const summary = options?.orderSummary;
+    const formatBeijing = (value: unknown) => {
+      if (typeof value !== "number" || !Number.isFinite(value)) return "";
+      const date = new Date(value * 1000);
+      if (Number.isNaN(date.getTime())) return "";
+      return new Intl.DateTimeFormat("zh-CN", {
+        timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+      }).format(date);
+    };
+    const tripParts = [
+      typeof summary?.date === "string" ? summary.date : "",
+      typeof summary?.train_code === "string" ? summary.train_code : "",
+      typeof summary?.from_station === "string" && typeof summary?.to_station === "string"
+        ? `${summary.from_station} → ${summary.to_station}` : "",
+      typeof summary?.seat === "string" ? summary.seat : "",
+    ].filter(Boolean);
+    const orderId = typeof summary?.order_id === "string" && summary.order_id.trim() ? summary.order_id.trim() : "";
+    const officialStatus = typeof summary?.official_status === "string" ? summary.official_status : "";
+    const officialLabels: Record<string, string> = {
+      pending_payment: summary?.kind === "alternate" ? "候补待支付" : "待支付",
+      active: "候补已生效",
+      fulfilled: "购票成功",
+      cancelled: "官方已取消",
+      expired: "已过期",
+      failed: "候补兑现失败",
+    };
+    const officialParts: string[] = [];
+    const verifiedAt = formatBeijing(summary?.official_verified_at);
+    if (verifiedAt) officialParts.push(`${verifiedAt} 核对`);
+    const review = isRecord(summary?.review) ? summary.review : null;
+    if (officialStatus === "pending_payment") {
+      const deadlineAt = formatBeijing(review?.payment_deadline_at);
+      if (deadlineAt) officialParts.push(`支付截止 ${deadlineAt}`);
+    } else if (officialStatus === "active" && typeof summary?.deadline === "string" && summary.deadline.trim()) {
+      officialParts.push(`截止兑现 ${summary.deadline.trim()}`);
+    }
+    const officialText = officialStatus
+      ? `${officialLabels[officialStatus] ?? officialStatus}${officialParts.length ? `（${officialParts.join("，")}）` : ""}`
+      : "尚无匹配的官网记录";
+    const risks = Array.isArray(summary?.history_risks)
+      ? summary.history_risks.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
+      : [];
+    const facts: ConfirmationFact[] = [
+      ...(tripParts.length ? [{ label: "行程", value: tripParts.join(" · ") }] : []),
+      orderId
+        ? { label: "单号", value: orderId, tone: "mono" as const }
+        : { label: "意图", value: String(payload.intent_id ?? ""), tone: "mono" as const },
+      { label: "官网状态", value: officialText, ...(officialStatus === "pending_payment" || officialStatus === "active" ? { tone: "warn" as const } : {}) },
+      ...(risks.length ? [{ label: "风险", value: risks.join("、"), tone: "warn" as const }] : []),
+    ];
+    const notes = [
+      "不会取消 12306 官网订单，仅解除本地锁定并保留原始记录。",
+      "请确认已在 12306 核实该单已结束，无待支付或进行中的重复订单。",
+    ];
+    return {
+      title: "确认人工核实并解除锁定",
+      okText: "确认解除",
+      danger: true,
+      facts,
+      notes,
+      message: [...facts.map(fact => `${fact.label}：${fact.value}`), ...notes].join("\n"),
     };
   }
   if (command === "clearLocalData") {
