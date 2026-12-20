@@ -6,14 +6,14 @@ RailWatch 12306 is a local desktop application. Security issues usually involve 
 
 `main` is the active development line. The separate `maint/1.1.2-candidate` branch records the maintenance baseline for existing 1.x installations.
 
-### 1.1.2 maintenance candidate
+### 1.1.2 maintenance release
 
-The maintenance build uses Node.js 22 and the Electron 39.8.10 version pinned in `package-lock.json`. [Upstream support for Electron 39 ended on May 5, 2026](https://releases.electronjs.org/schedule). This exception is limited to urgent duplicate prevention, migration and recovery on legacy systems. It provides no assurance of upstream security fixes. Record the exception owner and retirement date before release. Keep new features and the PR 03U runtime upgrade on the 2.0 line. Maintenance fixes ship independently of PR 03U.
+The maintenance build uses Node.js 22 and the Electron 39.8.10 version pinned in `package-lock.json`. [Upstream support for Electron 39 ended on May 5, 2026](https://releases.electronjs.org/schedule). This exception covers 1.1.2 maintenance for existing 1.x installations, including duplicate prevention, recovery and monitoring performance fixes. It provides no assurance of upstream security fixes. Repository maintainer [@shyrel666](https://github.com/shyrel666) owns the exception and will retire it by March 31, 2027. Keep new features and the PR 03U runtime upgrade on the 2.0 line. Maintenance fixes ship independently of PR 03U.
 
 - Use the maintenance commit's `.nvmrc`, `.python-version`, `package-lock.json` and `requirements.lock` together. Build with `npm ci` and `npm run package` on Windows. Keep maintenance artifacts and updates separate from the 2.0 candidate.
 - Use a compatible official Google Chrome installation with a visible, RailWatch-controlled session and a dedicated profile. Leave personal profiles untouched. Desktop startup alone does not establish browser compatibility. If Chrome cannot be verified, keep recovery local. Login, verification and payment remain under the user's control.
-- Recover only legacy 1.x data. Never open a protected directory written by 2.0 with this candidate. Taking over such a directory requires a maintenance build certified under PR 10. Preserve unresolved orders for read-only reconciliation without resubmitting transactions.
-- This candidate is not a public release. Complete native macOS 12+ installation and recovery checks on both arm64 and x64 before authorizing 1.1.2 for distribution.
+- Recover only legacy 1.x data. Never open a protected directory written by 2.0 with this build. Taking over such a directory requires a maintenance build certified under PR 10. Preserve unresolved orders for read-only reconciliation without resubmitting transactions.
+- For 1.1.2, publication requires the [Package Release workflow](.github/workflows/package-release.yml) to pass CI and build checks at the tagged commit. The macOS arm64 and x64 runners verify ad hoc signatures, run smoke tests with a temporary keychain and validate update metadata. Physical Mac installation, non-ASCII profile paths and recovery of existing 1.1.1 data on macOS remain unverified.
 
 ## Reporting A Vulnerability
 

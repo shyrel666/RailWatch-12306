@@ -29,6 +29,7 @@ def main():
     config = {**default_config(), "date_range": "单日", "train_code": "G101,G103",
               "seat_keyword": "二等座,一等座", "passengers": "演示乘客"}
     state = {**state_to_payload(RailWatchState.initial()),
+             "history_scan": {"state": "clear", "count": 0},
              "environment_ready": True, "login_ready": True, "query_ready": True}
     runtime = {"app_display_name": "RailWatch 12306", "app_version": version, "state": state,
                "date_policy": {"presale_window_days": 15}, "seat_capabilities": public_seat_capabilities(),
@@ -63,7 +64,7 @@ def main():
         if(name==='loadPreferences') return {theme,close_to_tray:false,notification_settings:{}};
         if(name==='savePreferences') {theme=payload.theme||theme;return {theme,notification_settings:{}};}
         if(name==='searchStations') return {items:[{name:payload.query,code:'DEMO',pinyin:''}],warning:null};
-        if(name==='orderHistory') return {items:orders,next_cursor:null};
+        if(name==='orderHistory') return {items:orders,next_cursor:null,history_scan:runtime.state.history_scan};
         if(name==='queryPulse') return {run_id:'demo-last-run',started_at:now-1800,target_at:null,
           trip:{from_station:'北京',to_station:'上海',date:config.date},recorded:24,active:false,
           items:Array.from({length:24},(_,i)=>({at:now-1800+i*45,date:config.date,
@@ -114,7 +115,8 @@ def main():
                     driver.execute_script("document.querySelector('.page-surface').scrollTop=0")
                     time.sleep(0.3)
                     assert driver.execute_script("return document.documentElement.scrollWidth<=innerWidth")
-                    assert f"v{version}" in driver.find_element("tag name", "body").text
+                    body = driver.find_element("tag name", "body").text
+                    assert f"v{version}" in body and "undefined" not in body
                     driver.save_screenshot(str(output_dir / f"{name}-v{version}.png"))
 
                 capture("dashboard")
@@ -139,7 +141,7 @@ def main():
                 ], config["date"])
                 snapshot = query_snapshot(config, rows, run_id="readme-demo", query_id="demo-query", sequence=1)
                 driver.execute_script("window.demoEmit('monitorTick',arguments[0])", {
-                    "run_id": "readme-demo", "loop": 1, "date": config["date"], "rows": rows, "snapshot": snapshot})
+                    "run_id": "readme-demo", "loop": 1, "date": config["date"], "snapshot": snapshot})
                 wait.until(lambda d: len(d.find_elements("css selector", ".query-date-group")) == 1)
                 capture("monitor")
             finally:

@@ -20,7 +20,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/images/dashboard-v1.1.1.png" alt="RailWatch v1.1.1 仪表盘：当前行程、下一步与购票日历（演示数据）" width="100%">
+  <img src="docs/images/dashboard-v1.1.2.png" alt="RailWatch v1.1.2 仪表盘：当前行程、下一步与购票日历（演示数据）" width="100%">
 </p>
 
 把行程填好，剩下的交给 RailWatch：它在起售时刻准点查询，有票自动提交，无票自动候补，拿到订单号后持续跟踪状态，需要你付款时第一时间提醒。登录和支付始终在 12306 官方页面完成，所有数据只保存在你的电脑上。
@@ -80,15 +80,15 @@
 <table>
   <tr>
     <td width="33%" align="center" valign="top">
-      <a href="docs/images/trip-setup-v1.1.1.png"><img src="docs/images/trip-setup-v1.1.1.png" alt="行程设置" width="100%"></a>
+      <a href="docs/images/trip-setup-v1.1.2.png"><img src="docs/images/trip-setup-v1.1.2.png" alt="行程设置" width="100%"></a>
       <br><sub><b>行程设置</b> · 路线、席别、乘客与策略</sub>
     </td>
     <td width="33%" align="center" valign="top">
-      <a href="docs/images/monitor-v1.1.1.png"><img src="docs/images/monitor-v1.1.1.png" alt="购票监控（深色主题）" width="100%"></a>
+      <a href="docs/images/monitor-v1.1.2.png"><img src="docs/images/monitor-v1.1.2.png" alt="购票监控（深色主题）" width="100%"></a>
       <br><sub><b>购票监控</b> · 实时查询结果（深色主题）</sub>
     </td>
     <td width="33%" align="center" valign="top">
-      <a href="docs/images/order-center-v1.1.1.png"><img src="docs/images/order-center-v1.1.1.png" alt="订单中心" width="100%"></a>
+      <a href="docs/images/order-center-v1.1.2.png"><img src="docs/images/order-center-v1.1.2.png" alt="订单中心" width="100%"></a>
       <br><sub><b>订单中心</b> · 订单状态与候补详情</sub>
     </td>
   </tr>
@@ -163,13 +163,17 @@
 <details>
 <summary><b>中途退出或电脑重启，订单会丢吗？</b></summary>
 
-不会。订单意图和官方订单号保存在本机，重新打开后会恢复原订单并提示你继续核对，确认结果之前不会重复提交。
+订单记录和已获取的官方订单号保存在本机。重新打开后，点击「继续核对」只会核实原订单，不会再次提交。如果看到「历史订单尚未核实」，请在「订单中心」点击「查看历史风险」，逐项对照 12306 官网的订单详情。核实前请保留本地数据，软件会暂停自动提交和自动候补。
 </details>
 
 <details>
 <summary><b>官方购票信息预填有什么使用条件？</b></summary>
 
-同时开启「定时开始」与「自动提交」、距起售至少 90 秒且本机时区为北京时间（`UTC+8`）时，RailWatch 会在准备阶段完成或复用 12306 官方购票信息预填，到点直接点击购票；全部预填候选确认售罄且开启了自动候补时会立即切回余票页执行候补。仅支持明确车次、支持自动提交的席别与成人票，不会删除或覆盖账号内其他乘车人的既有预填单（存在冲突或未及时解锁时自动回退常规余票查询）。本次没有用上预填时，购票监控会显示原因。由于 12306 官方预填直连确认弹窗暂不支持自选靠窗／过道，如需常规表单选座可在「行程设置 → 自动化」中关闭「官方预填加速」。
+请提前登录并启动监控。使用「定时开始」时，如果启用了自动提交或自动候补，软件会先核对已购行程。开始核对时距设定时间不足 2 分钟，本次任务会停止。只监控余票不受此限制。
+
+同时开启「定时开始」与「自动提交」，浏览器时区为北京时间（`UTC+8`），且准备预填时距起售至少 90 秒，RailWatch 才会尝试填写或复用 12306 官方预填单。请指定车次，选择支持自动提交的席别，并确保乘客均购买成人票。软件会保留账号内其他乘车人的既有预填单。遇到冲突或未及时解锁时，软件会回到常规余票查询，购票监控会显示原因。
+
+全部预填候选确认售罄且开启自动候补时，软件会切回余票页执行候补。官方预填确认弹窗暂不支持自选靠窗或过道。如需在常规表单选座，可在「行程设置 → 自动化」中关闭「官方预填加速」。
 </details>
 
 <details>
