@@ -2930,8 +2930,16 @@ class RailWatchBridge:
         trains = parse_codes(config.get("train_code", ""), upper=True)
         found = trip_conflicts(orders, config, dates, self.train_schedules.query_routes(trains)) if orders else []
         complete = timing.pop("complete", False) is True
-        if not found and (not complete or orders is None or timing.get("reason") or account_identity(driver) != account):
-            reason = {"unfinished_unreadable": "未完成订单列表尚未核实", "budget": "超出检查时限", "not_official_page": "当前不是官方订单页，可能需要重新登录",
+        incomplete = not found and (not complete or orders is None or bool(timing.get("reason")))
+        if not found and not incomplete and account_identity(driver) != account:
+            timing["reason"] = "account_changed"
+            incomplete = True
+        if incomplete:
+            reason = {"unfinished_unreadable": "未完成订单列表尚未核实", "untraveled_unreadable": "未出行订单列表尚未核实",
+                      "pagination_unreadable": "未出行订单存在多页，无法完整核实",
+                      "transport_unavailable": "未能建立官方订单响应核验",
+                      "account_changed": "登录账号未能复核或已变化", "partial": "订单列表信息不完整或存在弹窗提示",
+                      "budget": "超出检查时限", "not_official_page": "当前不是官方订单页，可能需要重新登录",
                       "tab_control_missing": "未找到未出行订单标签", "tab_not_active": "未出行订单标签未能切换",
                       "loading": "订单列表仍在加载"}.get(timing.get("reason"), f"读取中断（{timing.get('reason', '原因未知')}）")
             steps = "，".join(f"{label} {timing[key] / 1000:.1f} 秒" for key, label in (

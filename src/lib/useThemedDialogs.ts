@@ -5,6 +5,7 @@ import type { ConfirmFact, ConfirmRequestPayload, UpdateRuntimeState } from "../
 export type ThemedDialogOptions = {
   title: string;
   content: string;
+  monitor?: ConfirmRequestPayload["monitor"];
   facts?: ConfirmFact[];
   notes?: string[];
   okText: string;
@@ -40,6 +41,7 @@ export function useConfirmationBridge(showDialog: ThemedDialog): void {
     void showDialog({
       title: active.title,
       content: active.message,
+      ...(active.monitor ? { monitor: active.monitor } : {}),
       ...(active.facts?.length ? { facts: active.facts } : {}),
       ...(active.notes?.length ? { notes: active.notes } : {}),
       okText: active.okText ?? "确认",

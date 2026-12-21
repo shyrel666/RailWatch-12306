@@ -131,8 +131,18 @@ const cardDetail=c=>({train:txt(c.querySelector('.ticket-number')),
  seat:txt(c.querySelector('.ticket-info-txt span'))});
 const details=all('#ticket_card_list .ticket-card').map(cardDetail);
 // An empty tab keeps one visible .order-item that only wraps the official
-// "no orders" placeholder (observed 2026-11-10). It is not an order record.
-const orders=all('.order-item').filter(root=>!root.querySelector(':scope > .order-empty')).map(root=>{
+// "no orders" placeholder (observed 2026-11-10), the unloaded #not_complete
+// container before its AJAX finishes, or the official seat-adjustment banner.
+const isEmptyPlaceholder = root => {
+  const emptyNodes = [...root.querySelectorAll(':scope > .order-empty')].filter(visible);
+  return emptyNodes.length === 1
+    && [...root.children].filter(visible).length === 1
+    && !root.querySelector('.order-item-hd,.order-item-bd,.order-item-ft,table,button,input,select,[data-sequence],[data-sequenceno],.pay_order');
+};
+const isSeatAdjustNotice = root => !root.querySelector('.order-item-hd,.order-item-bd,.order-item-ft')
+  && !!root.querySelector('.icon-plaint-fill')
+  && /^因列车运行组织调整[，,]您的车次座位进行了如下调整[。.]不便之处[，,]请您谅解[！!]?$/.test(txt(root));
+const orders=all('.order-item').filter(root=>!isEmptyPlaceholder(root) && !(root.id==='not_complete' && !root.children.length && !txt(root)) && !isSeatAdjustNotice(root)).map(root=>{
  const header=txt(root.querySelector('.order-item-hd'));
  const ids=[...header.matchAll(/(?:候补单号|订单号码?)\s*[：:]\s*([A-Za-z0-9]+)/g)].map(m=>m[1]);
  // The regular unpaid card shows only its booking date in the header. Its
@@ -216,6 +226,9 @@ const alternateCheckout=/(?:^|\/)lineUp_payConfirm\.html$/.test(location.pathnam
    visible(alternatePayRoot) && visible(alternatePayButton) &&
    visible(document.querySelector('#J-lineUp-cancel')) &&
    /^\d+分\d{1,2}秒$/.test(txt(document.querySelector('#J-lineUp-showTime')));
+const pendingEmptyPattern=/^(?:您没有(?:待支付(?:订单)?|未完成的?订单)|(?:暂无|没有)(?:待支付|未完成的?)订单?)(?:哦)?[～~。！]?(?:\s+您可以通过车票预订功能[，,]来制定出行计划[。！]?)?$/;
+const isLoadingNode=e=>e.matches('.loading,.loading-box,#J-loading')||!!e.querySelector('img[alt="loading"],img[src*="loading"]');
+const isOrderAlert=e=>!!e.closest('.subway-order,.panel-tab,#J-order-payment,#not_complete,#not_travel')||/失败|异常|错误|繁忙|超时|冲突|无法|未登录/.test(txt(e));
 return {url:location.href, orders, dialogs, details, alternateCheckout,
  payment_countdown_seconds:alternateCheckout ? paymentCountdown(alternatePayRoot,[alternatePayButton]) : null,
  alternateCart:visible(document.querySelector('#hbSubmit')),
@@ -230,7 +243,7 @@ return {url:location.href, orders, dialogs, details, alternateCheckout,
  alternatePopup:visible(document.querySelector('#popup')),
  addedTrain:!!document.querySelector('#addTrainInput:checked,#addTrainInput input:checked,#contact_train:checked'),
  standing:txt(document.querySelector('#is_open')),
- pendingEmpty:all('#J-order-payment,#not_complete').some(e=>/您没有待支付|没有未完成|暂无待支付/.test(txt(e))) && orders.length===0 && !all('.loading,.loading-box,#J-loading').length,
+ pendingEmpty:all('#J-order-payment,#not_complete').some(e=>(e.id!=='not_complete'||isEmptyPlaceholder(e))&&pendingEmptyPattern.test(txt(e))) && orders.length===0 && !queueFailed && !queueWaiting && !officialProgress && !all('#chupiao_error,.panel-error,#paiduierror,.error-box,.order-error').length && !all('[role="alert"]').some(isOrderAlert) && !all('.loading,.loading-box,#J-loading,.mask').some(isLoadingNode),
  formReady:!(/(?:^|\/)prefill_list\.html$|(?:^|\/)prefill-editor\.html$/.test(location.pathname)) &&
    (visible(document.querySelector('#normal_passenger_id')) || visible(document.querySelector('#passenge_list'))),
  confirmation:visible(document.querySelector('#qr_submit_id')) || !!rwPrefillConfirmModal(),
@@ -1296,7 +1309,8 @@ class OrderPage:
     def _recovery_tab(self, label, url):
         current = urlparse(self.driver.current_url)
         expected = urlparse(url)
-        if not ((current.scheme, current.netloc, current.path) == (expected.scheme, expected.netloc, expected.path)
+        if not ((current.scheme, current.netloc, current.path, current.query)
+                == (expected.scheme, expected.netloc, expected.path, expected.query)
                 or self.allow_fixture and current.scheme == "file"):
             return None
         tabs = [element for element in self.driver.find_elements(By.CSS_SELECTOR, ".panel-tab .tab-hd-list > li > a")

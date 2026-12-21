@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { ConfirmationFact, ConfirmationPrompt } from "./confirmationBridge";
+import type { ConfirmationFact, ConfirmationPrompt, MonitorConfirmation } from "./confirmationBridge";
 
 export const RAILWATCH_COMMANDS = [
   "retryRuntime",
@@ -205,32 +205,59 @@ export function getCommandConfirmation(command: RailWatchCommandName, payload: R
   }
   if (command === "startMonitor") {
     const config = isRecord(payload.config) ? payload.config : payload;
-    const dates = Array.isArray(payload.expected_dates) ? payload.expected_dates.join("、") : String(config.date || "未指定");
+    const monitor: MonitorConfirmation = {
+      from: String(config.from_station_cn || "未指定"),
+      to: String(config.to_station_cn || "未指定"),
+      dates: Array.isArray(payload.expected_dates) ? payload.expected_dates.map(String) : [String(config.date || "未指定")],
+      trains: String(config.train_code || ""),
+      seats: String(config.seat_keyword || ""),
+      passengers: String(config.passengers || ""),
+      saleAt: config.timer_enabled ? String(config.sale_at || "未设置") : null,
+      autoStopAt: typeof config.auto_stop_at === "string" && config.auto_stop_at.trim() ? config.auto_stop_at : null,
+      maintenance: options?.maintenanceSleep === true ? "常规 01:00–05:00（周二 23:30 起）" : null,
+      submit: config.auto_submit ? "仅提交并确认与本次行程完全一致的普通订单。" : null,
+      alternate: config.auto_alternate ? {
+        plan: config.alternate_mode === "multiple"
+          ? `最多 ${config.alternate_max_combinations ?? 5} 个已选组合、3 个日期，合并为一单`
+          : "首个可用组合",
+        deadline: String(config.alternate_deadline || ""),
+        newTrains: config.alternate_accept_new_trains ? {
+          windows: Array.isArray(config.alternate_new_train_windows) ? config.alternate_new_train_windows.filter(isRecord)
+            .map(w => `${w.date} ${String(w.start_hour).padStart(2, "0")}:00–${String(w.end_hour).padStart(2, "0")}:00`) : [],
+          conditions: "区间包含同城站，席别同候补方案，票价不高于预付款。",
+        } : null,
+        terms: "仅自动确认二等座静音车厢提示和标准候补条款。提交前核对官网截止时间，须与所选时间一致。",
+      } : null,
+      watch: config.order_watch_enabled === false ? null
+        : `取得订单号后每 ${config.order_watch_interval_seconds ?? 60} 秒核对一次，可随时停止。`,
+      notice: config.auto_alternate ? "核验和支付（含候补预付款）须本人在官网完成。" : "核验和支付须本人在官网完成。",
+    };
+    const { submit, alternate, watch } = monitor;
     return {
       title: "核对本次监控",
+      okText: "确认启动",
+      monitor,
       message: [
-        `执行日期：${dates}`,
-        `路线：${config.from_station_cn || "未指定"} → ${config.to_station_cn || "未指定"}`,
-        `车次优先顺序：${config.train_code || "不限"}`,
-        `席别优先顺序：${config.seat_keyword || "不限"}`,
-        `乘客：${config.passengers || "未指定"}`,
-        `起售时刻：${config.timer_enabled ? config.sale_at || "未设置" : "未启用定时"}`,
-        ...(options?.maintenanceSleep === true ? ["夜间维护休眠：常规 01:00–05:00（周二 23:30 起）自动暂停，05:00 恢复（北京时间）"] : []),
-        ...(typeof config.auto_stop_at === "string" && config.auto_stop_at.trim()
-          ? [`自动停止时间（北京时间）：${config.auto_stop_at}`] : []),
-        `自动提交：${config.auto_submit ? "开" : "关"}；自动候补：${config.auto_alternate ? "开" : "关"}`,
-        config.alternate_mode === "multiple" ? `候补清单：最多${config.alternate_max_combinations ?? 5}个已配置组合、3个日期，合并为一个订单`
-          : "候补清单：首个可用组合",
-        ...(config.auto_submit ? ["仅本次授权自动提交并确认与上述行程完全一致的普通单核对信息。"] : []),
-        ...(config.auto_alternate ? [
-          `截止兑现时间：${config.alternate_deadline || "未选择"}（提交前核对官网选项）`,
-          config.alternate_accept_new_trains ? `接受新增列车：开启；${Array.isArray(config.alternate_new_train_windows)
-            ? config.alternate_new_train_windows.filter(isRecord).map(w => `${w.date} ${w.start_hour}点–${w.end_hour}点`).join("；") : "未设置时段"}；区间包含同城站，席别同候补方案，票价不高于预付款`
+        `执行日期：${monitor.dates.join("、") || "未指定"}`,
+        `路线：${monitor.from} → ${monitor.to}`,
+        `车次优先顺序：${monitor.trains || "不限"}`,
+        `席别优先顺序：${monitor.seats || "不限"}`,
+        `乘客：${monitor.passengers || "未指定"}`,
+        `起售时刻：${monitor.saleAt ?? "未启用定时"}`,
+        ...(monitor.maintenance ? [`夜间维护休眠：${monitor.maintenance}自动暂停，05:00 恢复（北京时间）`] : []),
+        ...(monitor.autoStopAt ? [`自动停止时间（北京时间）：${monitor.autoStopAt}`] : []),
+        `自动提交：${submit ? "开" : "关"}；自动候补：${alternate ? "开" : "关"}`,
+        ...(submit ? [submit] : []),
+        ...(alternate ? [
+          `候补清单：${alternate.plan}`,
+          `截止兑现时间：${alternate.deadline || "未选择"}`,
+          alternate.newTrains
+            ? `接受新增列车：${alternate.newTrains.windows.join("、") || "未设置时段"}。${alternate.newTrains.conditions}`
             : "接受新增列车：关闭",
-          "仅本次授权自动确认官网静音车厢提示和候补提交确认，限二等座静音提示与上述截止时间的标准条款。预付款须本人完成。",
+          alternate.terms,
         ] : []),
-        config.order_watch_enabled === false ? "持续订单核对：关闭" : `持续订单核对：开启，生效后每${config.order_watch_interval_seconds ?? 60}秒核对；可停止`,
-        "确认后按上述配置启动。核验和支付仍需在官方页面完成。",
+        ...(submit || alternate ? [`持续订单核对：${watch ?? "关闭"}`] : []),
+        (submit || alternate ? "授权仅对本次监控有效。" : "仅查询余票并提醒。") + monitor.notice,
       ].join("\n"),
     };
   }

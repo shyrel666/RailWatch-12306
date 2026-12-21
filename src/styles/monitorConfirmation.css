@@ -1,0 +1,142 @@
+/* Keep the title, scope of consent and actions visible while long trips scroll. */
+.railwatch-dialog.monitor-confirm {
+  --review-inset: 24px;
+  padding-bottom: 0;
+}
+.monitor-confirm .ant-modal-container,
+.monitor-confirm.ant-modal-confirm .ant-modal-body { padding: 0; }
+.monitor-confirm .ant-modal-confirm-body-wrapper {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 40px);
+}
+.monitor-confirm .ant-modal-confirm-body { min-height: 0; align-items: stretch; }
+.monitor-confirm .ant-modal-confirm-paragraph { min-width: 0; gap: 0; }
+.railwatch-dialog.monitor-confirm .ant-modal-confirm-title {
+  padding: 20px 54px 16px var(--review-inset);
+  font-size: 19px;
+  line-height: 26px;
+  font-weight: 650;
+}
+.monitor-confirm .ant-modal-confirm-content { min-height: 0; display: flex; }
+.monitor-review {
+  width: 100%;
+  padding: 0 var(--review-inset);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  color: var(--text);
+}
+.monitor-review:focus-visible { outline-offset: -3px; }
+.monitor-ticket {
+  padding: 18px 20px;
+  background: color-mix(in srgb, var(--accent-soft) 68%, var(--raised));
+  border-radius: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.monitor-ticket-head, .monitor-ticket-route, .monitor-ticket-dates {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.monitor-ticket-head { justify-content: space-between; }
+.monitor-ticket-route {
+  flex-wrap: nowrap;
+  gap: 14px;
+  font: 650 25px/1.35 var(--font-display);
+}
+.monitor-ticket-route strong { min-width: 0; }
+.monitor-ticket-route > span {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 84px;
+  flex: none;
+  color: var(--accent-text);
+  background: linear-gradient(currentColor, currentColor) left center / 34% 1px no-repeat,
+              linear-gradient(currentColor, currentColor) right center / 34% 1px no-repeat;
+}
+.monitor-ticket-route > span::before, .monitor-ticket-route > span::after {
+  content: "";
+  position: absolute;
+  width: 6px;
+  height: 6px;
+}
+.monitor-ticket-route > span::before { left: 0; border-radius: 50%; background: currentColor; }
+.monitor-ticket-route > span::after { right: 0; border: solid currentColor; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
+.monitor-ticket-dates { gap: 4px 9px; font-weight: 500; }
+.monitor-ticket-dates time { white-space: nowrap; }
+.monitor-ticket-dates time span { margin-left: 8px; color: var(--muted); }
+.monitor-ticket-summary, .monitor-ticket-list {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px dashed color-mix(in srgb, var(--accent-text) 26%, transparent);
+}
+.monitor-ticket-summary, .monitor-ticket-summary > span { display: flex; align-items: center; gap: 9px; }
+.monitor-ticket-summary { flex-wrap: wrap; justify-content: space-between; font-size: 15px; font-weight: 500; }
+.monitor-ticket-summary > span { min-width: 0; }
+.monitor-ticket-summary svg { color: var(--muted); }
+.monitor-ticket-summary b { font-size: 17px; }
+.monitor-ticket-list dt { color: var(--muted); font-size: 13px; }
+.monitor-ticket-summary b, .monitor-ticket-trains { color: var(--accent-text); font-family: var(--font-mono); }
+.monitor-ticket-item { display: inline-block; max-width: 100%; }
+.monitor-ticket-list { display: grid; gap: 7px; }
+.monitor-ticket-list > div { display: grid; grid-template-columns: 100px minmax(0, 1fr); align-items: baseline; gap: 6px; }
+.monitor-ticket-list dd { font-size: 14px; font-weight: 500; margin: 0; }
+.monitor-ticket-list small { margin-left: 10px; font-weight: 400; white-space: nowrap; }
+.monitor-ticket-list .monitor-ticket-dates { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr)); }
+.monitor-actions { margin-block: 5px; }
+.monitor-ticket:only-child { margin-bottom: 20px; }
+.monitor-action {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+  padding: 17px 2px;
+  line-height: 24px;
+}
+.monitor-action + .monitor-action { border-top: 1px solid var(--border); }
+.monitor-action dt { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; }
+.monitor-action dt svg, .monitor-action-off { color: var(--muted); }
+.monitor-action dt .lucide-check { padding: 2px; border-radius: 50%; background: var(--success); color: var(--surface); }
+.monitor-action dd { margin: 0; }
+.monitor-action p { margin: 6px 0 0; font-size: 13px; text-wrap: balance; }
+.monitor-alternate, .monitor-alternate > div, .monitor-windows { display: flex; flex-wrap: wrap; gap: 3px 24px; font-weight: 500; }
+.monitor-windows { font-variant-numeric: tabular-nums; margin-top: 6px; }
+.monitor-alternate { overflow: clip; }
+.monitor-alternate span { position: relative; }
+.monitor-alternate span::before { content: ""; position: absolute; inset: 6px auto 5px -12px; border-left: 1px solid var(--border-strong); }
+.monitor-confirm .ant-modal-confirm-btns {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px solid var(--border);
+  margin: 0;
+  padding: 16px var(--review-inset) 18px;
+}
+.monitor-confirm .ant-modal-confirm-btns > :last-child { flex: none; display: flex; justify-content: flex-end; }
+.monitor-confirm .ant-btn { height: 36px; min-width: 76px; }
+.monitor-confirm .ant-btn-primary { min-width: 104px; }
+.monitor-notice { display: flex; gap: 9px; text-align: left; color: var(--text); font-size: 13px; }
+.monitor-notice svg { margin-top: 1px; color: var(--accent-text); }
+.monitor-notice p { margin-top: 2px; font-size: 13px; }
+@media (max-width: 610px) {
+  .railwatch-dialog.monitor-confirm { --review-inset: 16px; }
+  .monitor-ticket { padding: 14px; }
+  .monitor-ticket-route { font-size: 21px; gap: 10px; }
+  .monitor-ticket-route > span { width: 62px; }
+  .monitor-ticket-list > div { grid-template-columns: 72px minmax(0, 1fr); }
+  .monitor-action { grid-template-columns: 1fr; gap: 5px; padding-block: 13px; }
+  .monitor-action dd { margin-left: 27px; }
+  .monitor-ticket-dates time { white-space: normal; }
+  .monitor-confirm .ant-modal-confirm-btns { flex-direction: column; align-items: stretch; }
+}
+@media (max-height: 640px) {
+  .monitor-confirm .ant-modal-confirm-body-wrapper { max-height: calc(100dvh - 24px); }
+  .railwatch-dialog.monitor-confirm .ant-modal-confirm-title { padding-block: 14px; }
+  .monitor-action { padding-block: 11px; }
+  .monitor-confirm .ant-modal-confirm-btns { padding-block: 10px; }
+}

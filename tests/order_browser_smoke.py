@@ -221,6 +221,473 @@ class OrderBrowserTests(unittest.TestCase):
         for kwargs in ({"login":"N"}, {"username":" "}, {"header":"changed"}, {"ok":False}, {"hang":True}):
             self.assertIsNone(probe(**kwargs)[0])
 
+        # Live train_order.html race: page initializes window.getUserName and #J-header-logout
+        # while ACCOUNT_CONF_JS fetch('/otn/login/conf') is in flight.
+        def probe_init_race(late_user, late_name):
+            return self.driver.execute_async_script("""
+                const [script, expectedUser, lateUser, lateName, done] = arguments;
+                const loc = {origin:'https://kyfw.12306.cn', protocol:'https:', href:'https://kyfw.12306.cn/otn/view/train_order.html'};
+                const page = {};
+                const li = document.createElement('li');
+                li.id = 'J-header-logout'; li.style.display = 'none';
+                const a = document.createElement('a'); a.className = 'txt-primary';
+                li.append(a); document.body.append(li);
+                const fetch = async () => {
+                  page.getUserName = lateUser;
+                  page.nameShow = lateName;
+                  page.isLogin = 'Y';
+                  page.ajaxLogin_flag = true;
+                  a.innerText = lateName;
+                  li.style.display = 'block';
+                  return {ok:true, json:async()=>({data:{is_login:'Y', user_name:expectedUser, name:'测试'}})};
+                };
+                const run = new Function('location','window','document','fetch',
+                  'return function(){'+script+'}')(loc, page, document, fetch);
+                run(true, false, id => { li.remove(); done(id); });
+            """, ACCOUNT_CONF_JS, user, late_user, late_name)
+        self.assertEqual(probe_init_race(user, "测试"), digest)
+        self.assertIsNone(probe_init_race("other.user", "测试"))
+        self.assertIsNone(probe_init_race(user, "别人"))
+
+        # P1-3: initializing window.getUserName during fetch must NOT return a reusable stamp.
+        init_with_prior = self.driver.execute_async_script("""
+            const [script, expectedUser, done] = arguments;
+            const loc = {origin:'https://kyfw.12306.cn', protocol:'https:', href:'https://kyfw.12306.cn/otn/confirmPassenger/initDc'};
+            const page = {};
+            const a = document.createElement('a'); a.id = 'login_user'; a.innerText = '您好，测试';
+            document.body.append(a);
+            const fetch = async () => {
+              page.getUserName = expectedUser; page.nameShow = '测试'; page.isLogin = 'Y'; page.ajaxLogin_flag = true;
+              return {ok:true, json:async()=>({data:{is_login:'Y', user_name:expectedUser, name:'测试'}})};
+            };
+            const run = new Function('location','window','document','fetch',
+              'return function(){'+script+'}')(loc, page, document, fetch);
+            run(true, false, '', result => { a.remove(); done(result); });
+        """, ACCOUNT_CONF_JS, user)
+        self.assertEqual(init_with_prior, digest)
+        self.assertNotIsInstance(init_with_prior, dict)
+
+    def test_live_train_order_empty_dom_and_mask_loading_states(self):
+        from railwatch_order_page import SNAPSHOT_JS
+        from railwatch_trip_check import TAB_STATE_JS
+        # Exact DOM skeleton captured from live https://kyfw.12306.cn/otn/view/train_order.html.
+        self.js("""
+          document.body.innerHTML = `
+            <div class="panel-tab">
+              <div class="tab-hd">
+                <ul class="tab-hd-list" id="order_tab">
+                  <li class="active"><a href="javascript:;">未完成订单 </a></li>
+                  <li data-type="0"><a href="javascript:;">未出行订单 </a></li>
+                  <li data-type="1"><a href="javascript:;">历史订单</a></li>
+                </ul>
+              </div>
+              <div class="tab-bd">
+                <div class="tab-item" id="tab0" style="display:block">
+                  <div class="order-item" id="not_complete"></div>
+                </div>
+                <div class="tab-item" id="tab1" style="display:none">
+                  <div id="not_travel"></div>
+                </div>
+              </div>
+            </div>
+            <div class="panel-tab" id="noDataDom" style="display:none">
+              <div class="order-empty"><div class="empty-txt"><p>您没有对应的订单内容哦～</p></div></div>
+            </div>
+            <div class="mask" id="rw_mask" style="display:block">
+              <img src="../images/loading.gif" alt="loading" />
+            </div>
+          `;
+        """)
+        # 1) Initial unloaded #not_complete with .mask loading: no phantom order card, loading detected.
+        snap = self.js(SNAPSHOT_JS)
+        state = self.js(TAB_STATE_JS)
+        self.assertEqual(snap["orders"], [])
+        self.assertFalse(snap["pendingEmpty"])
+        self.assertEqual(state["active"], ["未完成订单"])
+        self.assertEqual(state["loading"], 1)
+        self.assertFalse(state["empty"])
+        # 2) Unfinished AJAX renders #no_data_temp ("未完成的订单") while mask still fading -> not pendingEmpty yet.
+        self.js("""
+          document.getElementById('not_complete').innerHTML = `
+            <div class="order-empty"><div class="empty-txt">
+              <p>您没有未完成的订单哦～</p>
+              <p>您可以通过<a href="https://kyfw.12306.cn/otn/leftTicket/init">车票预订</a>功能，来制定出行计划。</p>
+            </div></div>`;
+        """)
+        self.assertFalse(self.js(SNAPSHOT_JS)["pendingEmpty"])
+        # 3) Mask hides -> pendingEmpty is True, orders still [], untraveled empty stays False.
+        self.js("document.getElementById('rw_mask').style.display = 'none';")
+        snap = self.js(SNAPSHOT_JS)
+        state = self.js(TAB_STATE_JS)
+        self.assertEqual(snap["orders"], [])
+        self.assertTrue(snap["pendingEmpty"])
+        self.assertEqual(state["loading"], 0)
+        self.assertFalse(state["empty"])
+        # 4) Switch to untraveled tab before AJAX finishes (#not_travel blank) -> empty must be False (fail closed).
+        self.js("""
+          const items = document.querySelectorAll('#order_tab li');
+          items[0].classList.remove('active'); items[1].classList.add('active');
+          document.getElementById('tab0').style.display = 'none';
+          document.getElementById('tab1').style.display = 'block';
+        """)
+        state = self.js(TAB_STATE_JS)
+        self.assertEqual(state["active"], ["未出行订单"])
+        self.assertFalse(state["empty"])
+        # 5) Untraveled AJAX renders real #no_data_temp ("对应的订单内容") -> empty becomes True!
+        self.js("""
+          document.getElementById('not_travel').innerHTML = `
+            <div class="order-empty"><div class="empty-txt">
+              <p>您没有对应的订单内容哦～</p>
+              <p>您可以通过<a href="https://kyfw.12306.cn/otn/leftTicket/init">车票预订</a>功能，来制定出行计划。</p>
+            </div></div>`;
+        """)
+        state = self.js(TAB_STATE_JS)
+        self.assertTrue(state["empty"])
+        self.assertEqual(state["loading"], 0)
+        self.assertEqual(self.js(SNAPSHOT_JS)["orders"], [])
+        # 6) P1-1: sibling error next to empty placeholder or missing #not_travel must fail closed.
+        self.js("document.getElementById('not_travel').insertAdjacentHTML('beforeend', '<div class=\"error-txt\">查询失败，请重试</div>');")
+        self.assertFalse(self.js(TAB_STATE_JS)["empty"])
+        self.js("document.getElementById('not_travel').remove(); document.getElementById('noDataDom').style.display='block';")
+        self.assertFalse(self.js(TAB_STATE_JS)["empty"])
+        # 7) P2-1: composite .loading.mask without <img> still counts as loading.
+        self.js("""
+          document.body.innerHTML = `
+            <div class="order-item" id="not_complete"><div class="order-empty"><p>您没有未完成的订单哦～</p></div></div>
+            <div class="loading mask">加载中</div>`;
+        """)
+        self.assertEqual(self.js(TAB_STATE_JS)["loading"], 1)
+        self.assertFalse(self.js(SNAPSHOT_JS)["pendingEmpty"])
+        # 8) P1-1 & P1-2: substring error in #not_complete, hidden .order-empty + real order, and #chupiao_error.
+        self.js("""document.body.innerHTML = '<div class="order-item" id="not_complete"><div class="order-empty"><p>查询失败，不能确定是否没有未完成的订单</p></div></div>';""")
+        self.assertFalse(self.js(SNAPSHOT_JS)["pendingEmpty"])
+        self.js("""document.body.innerHTML = '<div class="order-item" id="not_complete"><div class="order-empty" hidden></div><div class="order-item-hd">订单号：E123456</div><div>天津西 大兴机场 G8846 2026-11-24</div><div class="ticket-status-name">待支付</div></div>';""")
+        snap_hidden = self.js(SNAPSHOT_JS)
+        self.assertEqual([o["order_id"] for o in snap_hidden["orders"]], ["E123456"])
+        self.assertFalse(snap_hidden["pendingEmpty"])
+        self.js("""document.body.innerHTML = '<div id="chupiao_error"><div class="panel-error"><div class="error-tit">哎呀，出票失败了！</div></div></div>';""")
+        self.assertTrue(self.js(TAB_STATE_JS)["failure"])
+        # 9) P0-3 & P2-2: #J-Trip pagination detection and seat-adjustment notice banner filtering.
+        self.js("""
+          document.body.innerHTML = `
+            <div id="not_travel">
+              <div class="order-item"><i class="icon icon-plaint-fill"></i><div><a>因列车运行组织调整，您的车次座位进行了如下调整。不便之处，请您谅解！</a></div></div>
+              ${arguments[0]}
+            </div>
+            <div id="J-Trip" class="pagination"><div class="page-all">共<strong>2</strong>页</div><ul class="page-num"><li class="active"><a>1</a></li><li><a data-page="2">2</a></li><li><a class="next">下一页</a></li></ul></div>`;
+        """, self.live_untraveled_card())
+        self.assertTrue(self.js(TAB_STATE_JS)["morePages"])
+        self.assertEqual([o["order_id"] for o in self.js(SNAPSHOT_JS)["orders"]], ["EDEMOORDER1"])
+        # 10) Invalid 0/NaN pager, outside-container card, empty placeholder with footer button, and unrelated page alert.
+        for bad_pages in ("NaN", "0"):
+            self.js("document.querySelector('#J-Trip .page-all strong').textContent = arguments[0];"
+                    "document.querySelector('#J-Trip a.next').classList.add('disabled');"
+                    "document.querySelectorAll('#J-Trip a[data-page]').forEach(e => e.remove());", bad_pages)
+            self.assertTrue(self.js(TAB_STATE_JS)["morePages"], bad_pages)
+        self.js("document.getElementById('J-Trip').style.display = 'none';"
+                "document.body.insertAdjacentHTML('beforeend', arguments[0]);", self.live_untraveled_card())
+        self.assertFalse(self.js(TAB_STATE_JS)["untraveledScoped"])
+        self.js("""
+          document.body.innerHTML = `
+            <div class="order-item" id="not_complete">
+              <div class="order-empty"><p>您没有未完成的订单哦～</p></div>
+              <div class="order-item-ft"><button data-sequence="EDEMO2" aria-label="去支付"></button></div>
+            </div>`;
+        """)
+        self.assertFalse(self.js(SNAPSHOT_JS)["pendingEmpty"])
+        self.assertEqual(len(self.js(SNAPSHOT_JS)["orders"]), 1)
+        self.js("""
+          document.body.innerHTML = `
+            <div class="panel-tab"><div class="tab-bd"><div class="tab-item" style="display:block">
+              <div id="not_travel">${arguments[0]}</div>
+            </div></div></div>
+            <span role="alert">日期已更新</span>`;
+        """, self.live_untraveled_card())
+        self.assertFalse(self.js(TAB_STATE_JS)["failure"])
+        self.js("document.body.insertAdjacentHTML('beforeend', '<span role=\"alert\">查询失败</span>');")
+        self.assertTrue(self.js(TAB_STATE_JS)["failure"])
+
+    def test_cdp_transport_observer_and_lifecycle_on_loopback(self):
+        import hashlib
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlsplit
+        from selenium.common.exceptions import WebDriverException
+        from railwatch_trip_check import ORDER_TRANSPORT_OBSERVER_JS, ORDER_URL, read_existing_orders
+
+        state_cfg = {"mode": "ok"}
+
+        class LoopbackHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, payload, content_type="application/json", status=200):
+                raw = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionError):
+                    pass
+
+            def do_GET(self):
+                name = urlsplit(self.path).path.rsplit("/", 1)[-1]
+                if name == "probe.html":
+                    return self.reply(b"<!doctype html><body>probe</body>", "text/html")
+                if name == "train_order.html":
+                    html = """<!doctype html><meta charset="utf-8"><body>
+                    <div class="panel-tab">
+                      <div class="tab-hd"><ul class="tab-hd-list" id="order_tab">
+                        <li class="active"><a href="javascript:;">未完成订单</a></li>
+                        <li data-type="0"><a href="javascript:;">未出行订单</a></li>
+                      </ul></div>
+                      <div class="tab-bd">
+                        <div class="tab-item" id="p0" style="display:block"><div class="order-item" id="not_complete"></div></div>
+                        <div class="tab-item" id="p1" style="display:none"><input id="noTripName" value=""><div id="not_travel"></div><div id="J-Trip" style="display:none"><div class="page-all">共<strong>1</strong>页</div></div></div>
+                      </div>
+                    </div>
+                    <script>
+                    const fmt = d => { const t = new Date(); t.setDate(t.getDate() + d); return `${t.getFullYear()}-${String(t.getMonth()+1).padStart(2,'0')}-${String(t.getDate()).padStart(2,'0')}`; };
+                    fetch('/otn/queryOrder/queryMyOrderNoComplete', {method:'POST', body:'_json_att='}).then(r=>r.json()).then(()=>{
+                      document.getElementById('not_complete').innerHTML = '<div class="order-empty"><p>您没有未完成的订单哦～</p></div>';
+                    }).catch(()=>{
+                      document.getElementById('not_complete').innerHTML = '<div class="order-empty"><p>您没有未完成的订单哦～</p></div>';
+                    });
+                    document.querySelector('#order_tab li[data-type="0"] a').addEventListener('click', () => {
+                      const items = document.querySelectorAll('#order_tab li');
+                      items[0].classList.remove('active'); items[1].classList.add('active');
+                      document.getElementById('p0').style.display='none'; document.getElementById('p1').style.display='block';
+                      const q = new URLSearchParams({come_from_flag:'my_order', pageIndex:'0', pageSize:'8', query_where:'G',
+                        queryStartDate:fmt(-29), queryEndDate:fmt(0), queryType:'1', sequeue_train_name:''});
+                      const sendQuery = seq => fetch('/otn/queryOrder/queryMyOrder?seq=' + seq, {method:'POST', body:q.toString()})
+                        .then(r=>r.json()).then(res => {
+                          const list = res?.data?.OrderDTODataList || [];
+                          if (!list.length) {
+                            document.getElementById('not_travel').innerHTML = '<div class="order-empty"><p>您没有对应的订单内容哦～</p></div>';
+                          } else {
+                            document.getElementById('not_travel').innerHTML = list.map(o =>
+                              `<div class="order-item"><div class="order-item-hd">订单号：${o.sequence_no}</div>` +
+                              `<div class="order-item-bd">天津西 大兴机场 G8846 2026-11-24 13:24 开 ` +
+                              `<span class="name-yichu" title="${o.tickets[0].passengerDTO.passenger_name}">${o.tickets[0].passengerDTO.passenger_name}</span> ` +
+                              `<div class="ticket-status-name">已支付</div></div></div>`).join('');
+                            const tot = res.data.order_total_number;
+                            document.querySelector('#J-Trip strong').textContent = String(Math.ceil(tot / 8));
+                            document.getElementById('J-Trip').style.display = 'block';
+                          }
+                        });
+                      sendQuery(1);
+                      if (location.hash === '#race') setTimeout(() => sendQuery(2), 5);
+                    });
+                    </script></body>"""
+                    return self.reply(html.encode("utf-8"), "text/html")
+                return self.reply(b"", "text/plain", 204)
+
+            def do_POST(self):
+                parsed = urlsplit(self.path)
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8")
+                qs = parse_qs(parsed.query)
+                if parsed.path.endswith("/queryMyOrderNoComplete"):
+                    if state_cfg["mode"] == "proxy_no_cdp":
+                        return self.reply({"status": False}, status=500)
+                    return self.reply({"status": True, "data": None})
+                if "probe=" in parsed.query:
+                    case = qs["probe"][0]
+                    if "delay" in case:
+                        time.sleep(0.12)
+                    if "500" in case:
+                        return self.reply({"status": False}, status=500)
+                    if case == "paid":
+                        return self.reply({"status": True, "messages": [], "validateMessages": {},
+                                           "data": {"order_total_number": "1",
+                                                    "OrderDTODataList": [{"sequence_no": "EDEMO77", "secret": "NEVER_PERSIST"}]}})
+                    if case == "msg_str":
+                        return self.reply({"status": True, "messages": "查询失败", "data": {"order_total_number": 0, "OrderDTODataList": []}})
+                    if case == "vm_arr":
+                        return self.reply({"status": True, "validateMessages": ["系统繁忙"], "data": {"order_total_number": 0, "OrderDTODataList": []}})
+                    if case == "httpstatus":
+                        return self.reply({"status": True, "httpstatus": 500, "data": {"order_total_number": 0, "OrderDTODataList": []}})
+                    if case == "arr_total":
+                        return self.reply({"status": True, "data": {"order_total_number": [0], "OrderDTODataList": []}})
+                    if case == "dup_id":
+                        row = {"sequence_no": "EDEMO1", "tickets": [{"passengerDTO": {"passenger_name": "甲"}}]}
+                        return self.reply({"status": True, "data": {"order_total_number": 2, "OrderDTODataList": [row, row]}})
+                    if case == "empty_name":
+                        row = {"sequence_no": "EDEMO1", "tickets": [{"passengerDTO": {"passenger_name": ""}}]}
+                        return self.reply({"status": True, "data": {"order_total_number": 1, "OrderDTODataList": [row]}})
+                    return self.reply({"status": True, "messages": [], "validateMessages": {},
+                                       "data": {"order_total_number": 0, "OrderDTODataList": []}})
+                mode = state_cfg["mode"]
+                seq = qs.get("seq", ["1"])[0]
+                row_conflict = {"sequence_no": "EDEMO9", "tickets": [{"passengerDTO": {"passenger_name": "样本乘客1"}}]}
+                row_other = {"sequence_no": "EDEMO1", "tickets": [{"passengerDTO": {"passenger_name": "他人"}}]}
+                if mode == "race":
+                    if seq == "1":
+                        time.sleep(0.12)
+                        return self.reply({"status": True, "data": {"OrderDTODataList": [], "order_total_number": 0}})
+                    return self.reply({"status": True, "data": {"OrderDTODataList": [row_conflict], "order_total_number": 1}})
+                if mode == "no_total":
+                    return self.reply({"status": True, "data": {"OrderDTODataList": [row_other]}})
+                return self.reply({"status": True, "data": {"OrderDTODataList": [row_other], "order_total_number": 1}})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_port}/otn/view/"
+        try:
+            # 1) Direct CDP observer verification across XHR, fetch, FormData, Request, scope, messages, and races.
+            script_id = self.driver.execute_cdp_cmd(
+                "Page.addScriptToEvaluateOnNewDocument", {"source": ORDER_TRANSPORT_OBSERVER_JS}
+            )["identifier"]
+            try:
+                probe_js = r"""
+                const [kind, done] = arguments;
+                const url = '/otn/queryOrder/queryMyOrder?probe=';
+                const fmt = d => { const t = new Date(); t.setDate(t.getDate() + d); return `${t.getFullYear()}-${String(t.getMonth()+1).padStart(2,'0')}-${String(t.getDate()).padStart(2,'0')}`; };
+                const full = new URLSearchParams({come_from_flag:'my_order', pageIndex:'0', pageSize:'8', query_where:'G',
+                  queryStartDate:fmt(-29), queryEndDate:fmt(0), queryType:'1', sequeue_train_name:''}).toString();
+                const sleep = ms => new Promise(r => setTimeout(r, ms));
+                (async () => {
+                  let pass = null;
+                  if (kind === 'full_scoped') pass = await fetch(url + 'paid', {method:'POST', body:full}).then(r=>r.json()).then(j=>j.data.OrderDTODataList[0].secret === 'NEVER_PERSIST');
+                  else if (kind === 'form_hist') { const f = new FormData(); f.set('query_where', 'H'); await fetch(url + 'ok', {method:'POST', body:f}); }
+                  else if (kind === 'req_hist') await fetch(new Request(url + 'ok', {method:'POST', body:'query_where=H'}));
+                  else if (kind === 'url_hist') await fetch(url + 'ok&query_where=H', {method:'POST', body:'pageIndex=0'});
+                  else if (kind === 'bad_scope') await fetch(url + 'ok', {method:'POST', body:'query_where=X'});
+                  else if (kind === 'filtered') await fetch(url + 'ok', {method:'POST', body:full + 'OTHER'});
+                  else if (kind === 'narrow_date') await fetch(url + 'ok', {method:'POST', body:full.replace(fmt(-29), fmt(-2))});
+                  else if (kind === 'race') await Promise.all([fetch(url + 'ok_delay', {method:'POST', body:full}), fetch(url + 'paid', {method:'POST', body:full})]);
+                  else if (kind === 'throw_send') {
+                    const x = new XMLHttpRequest(); x.open('POST', url + 'ok'); x.send(full);
+                    try { x.send(full); } catch {}
+                    await sleep(60);
+                  } else await fetch(url + kind, {method:'POST', body:full});
+                  await sleep(30);
+                  done({bucket: {...window.__railwatchOrderTransport.untraveled}, pass,
+                        leaked: /NEVER_PERSIST|EDEMO77/.test(JSON.stringify(window.__railwatchOrderTransport))});
+                })();
+                """
+                for kind, want_requests, want_ok, want_scoped in (
+                        ("full_scoped", 1, True, True),
+                        ("form_hist", 0, False, False),
+                        ("req_hist", 0, False, False),
+                        ("url_hist", 0, False, False),
+                        ("bad_scope", 1, False, False),
+                        ("filtered", 1, False, False),
+                        ("narrow_date", 1, False, False),
+                        ("msg_str", 1, False, False),
+                        ("vm_arr", 1, False, False),
+                        ("httpstatus", 1, False, False),
+                        ("arr_total", 1, False, False),
+                        ("dup_id", 1, False, False),
+                        ("empty_name", 1, False, False),
+                        ("race", 2, False, False),
+                        ("throw_send", 2, False, False)):
+                    self.driver.get(base + "probe.html")
+                    res = self.driver.execute_async_script(probe_js, kind)
+                    b = res["bucket"]
+                    self.assertEqual((b["requests"], b["inFlight"], b["ok"], b["scoped"], res["leaked"]),
+                                     (want_requests, 0, want_ok, want_scoped, False), (kind, res))
+                    if kind == "full_scoped":
+                        self.assertTrue(res["pass"])
+            finally:
+                self.driver.execute_cdp_cmd("Page.removeScriptToEvaluateOnNewDocument", {"identifier": script_id})
+
+            # 2) End-to-end preflight over loopback: valid clear, concurrent race, missing total, and filtered redirect.
+            account = hashlib.sha256(b"probe-user").hexdigest()
+            def run_preflight(mode, target_suffix="train_order.html", driver_obj=None, cancel_on_wait=False, switch_focus=False):
+                state_cfg["mode"] = mode
+                drv = driver_obj or self.driver
+                task = MonitorTask({})
+                def waiter(dt):
+                    if cancel_on_wait:
+                        task.cancel.set()
+                    else:
+                        time.sleep(dt)
+                page = OrderPage(drv, task.cancel.is_set, waiter, poll_interval=0.05)
+                page.expected_account = account
+                starting = self.driver.current_window_handle
+                def snap():
+                    if switch_focus:
+                        self.driver.switch_to.window(starting)
+                        raise RuntimeError("switched focus")
+                    from railwatch_order_page import SNAPSHOT_JS
+                    s = self.driver.execute_script(SNAPSHOT_JS)
+                    if isinstance(s, dict):
+                        s["url"] = ORDER_URL
+                    return s
+                page.snapshot = snap
+                timing = {}
+                with patch("railwatch_trip_check.account_identity", return_value=account):
+                    orders = read_existing_orders(page, url=base + target_suffix, budget=6.0, settle=0.8, timing=timing)
+                return orders, timing
+
+            orders_ok, t_ok = run_preflight("ok")
+            self.assertEqual([o["order_id"] for o in orders_ok], ["EDEMO1"])
+            self.assertTrue(t_ok.get("complete"))
+
+            _, t_race = run_preflight("race", "train_order.html#race")
+            self.assertFalse(t_race.get("complete"))
+            self.assertEqual(t_race.get("reason"), "untraveled_unreadable")
+
+            _, t_nototal = run_preflight("no_total")
+            self.assertFalse(t_nototal.get("complete"))
+            self.assertEqual(t_nototal.get("reason"), "untraveled_unreadable")
+
+            # Redirected URL with query string fails _recovery_tab when driver lands on ?sequence_no=OTHER.
+            orig_get = self.driver.get
+            with patch.object(self.driver, "get", side_effect=lambda u: orig_get(u + "?sequence_no=OTHER")):
+                _, t_filtered_url = run_preflight("ok")
+            self.assertFalse(t_filtered_url.get("complete"))
+            self.assertEqual(t_filtered_url.get("reason"), "tab_control_missing")
+
+            # 3) Lifecycle: cancellation under guard_browser, cross-tab sentinel preservation, and proxy without CDP.
+            self.driver.get(base + "probe.html")
+            starting = self.driver.current_window_handle
+            self.driver.set_page_load_timeout(30)
+            task_cancel = MonitorTask({})
+            with guard_browser(self.driver, task_cancel, lambda: None, call_lock=threading.RLock()):
+                page_c = OrderPage(self.driver, task_cancel.cancel.is_set, lambda dt: task_cancel.cancel.set(), poll_interval=0.05)
+                page_c.expected_account = account
+                from railwatch_order_page import SNAPSHOT_JS
+                page_c.snapshot = lambda: {**self.driver.execute_script(SNAPSHOT_JS), "url": ORDER_URL}
+                with patch("railwatch_trip_check.account_identity", return_value=account), self.assertRaises(TaskCancelled):
+                    read_existing_orders(page_c, url=base + "train_order.html", budget=6.0, settle=0.8)
+            self.assertEqual(self.driver.window_handles, [starting])
+            self.assertEqual(self.driver.current_window_handle, starting)
+            self.assertEqual(self.driver.timeouts.page_load, 30)
+
+            sentinel_id = self.driver.execute_cdp_cmd(
+                "Page.addScriptToEvaluateOnNewDocument", {"source": "window.__rwOrigSentinel = true;"}
+            )["identifier"]
+            try:
+                with self.assertRaises(RuntimeError):
+                    run_preflight("ok", switch_focus=True)
+                self.assertEqual(self.driver.window_handles, [starting])
+                self.assertEqual(self.driver.current_window_handle, starting)
+                self.driver.get(base + "probe.html")
+                self.assertTrue(self.driver.execute_script("return window.__rwOrigSentinel === true"))
+            finally:
+                self.driver.execute_cdp_cmd("Page.removeScriptToEvaluateOnNewDocument", {"identifier": sentinel_id})
+
+            class DriverProxy:
+                def __init__(self, inner):
+                    self._inner = inner
+                def __getattr__(self, name):
+                    if name == "execute_cdp_cmd":
+                        raise WebDriverException("cdp unavailable")
+                    return getattr(self._inner, name)
+
+            orders_proxy, t_proxy = run_preflight("proxy_no_cdp", driver_obj=DriverProxy(self.driver))
+            self.assertIsNone(orders_proxy)
+            self.assertFalse(t_proxy.get("complete"))
+            self.assertEqual(t_proxy.get("reason"), "transport_unavailable")
+            self.assertEqual(self.driver.window_handles, [starting])
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_classic_login_header_and_hot_account_request_count(self):
         import hashlib
         from railwatch_trip_check import ACCOUNT_CONF_JS

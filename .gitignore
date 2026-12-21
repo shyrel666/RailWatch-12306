@@ -58,3 +58,4 @@ assets/images/icon-imagegen.*
 /docs/releases/*
 !/docs/releases/v1.1.2.md
 !/docs/releases/v1.1.3.md
+!/docs/releases/v1.1.4.md

@@ -136,6 +136,7 @@ class FakeTabs:
         self.tab = Mock()
         self.tab.click.side_effect = lambda: setattr(self, "active", "未出行订单")
         self.driver = Mock()
+        self.driver._allow_unverified_transport = True
         self.driver.current_window_handle = "main"
         self.driver.window_handles = self.handles
         self.driver.timeouts.page_load = 30
@@ -144,6 +145,7 @@ class FakeTabs:
         self.driver.close.side_effect = self.close_tab
         self.driver.execute_script.side_effect = lambda script: {"active": [self.active], "loading": self.loading}
         self.page = Mock(spec=OrderPage)
+        self.page._allow_unverified_transport = True
         self.page.driver, self.page.poll_interval = self.driver, 0.1
         self.page.stop = Mock(return_value=False)
         self.page.wait = Mock(side_effect=lambda seconds: setattr(self, "elapsed", self.elapsed + seconds))
@@ -517,6 +519,303 @@ class BridgeTripCheckTests(unittest.TestCase):
                 timing = {}
                 self.assertEqual(tabs.read(timing=timing), [] if empty else None)
                 self.assertEqual(timing.get("complete") is True, empty)
+
+    def test_unfinished_tab_waits_for_async_empty_and_recovers_without_poisoning_reason(self):
+        tabs = FakeTabs([], [], unfinished_empty=False, loading=1)
+        tabs.page.expected_account = "a" * 64
+        tabs.driver.execute_async_script.return_value = "a" * 64
+        tabs.driver.execute_script.side_effect = lambda js: {
+            "active": [tabs.active], "loading": tabs.loading, "empty": tabs.active == "未出行订单",
+        }
+        def wait(seconds):
+            tabs.elapsed += seconds
+            if tabs.elapsed >= 0.3:
+                tabs.loading = 0
+                tabs.unfinished_empty = True
+        tabs.page.wait.side_effect = wait
+        timing = {}
+        self.assertEqual(tabs.read(budget=10.0, settle=3.0, timing=timing), [])
+        self.assertTrue(timing.get("complete"))
+        self.assertNotIn("reason", timing)
+        self.assertAlmostEqual(timing["tabs_ms"], 300, delta=1)
+        tabs.assert_restored(self)
+
+        # If unfinished stays stuck, it stops waiting in time to leave untraveled a full settle window.
+        stuck = FakeTabs([], [card()], unfinished_empty=False, loading=1)
+        stuck.driver.execute_script.side_effect = lambda js: {
+            "active": [stuck.active], "loading": 1 if stuck.active == "未完成订单" else 0, "empty": False,
+        }
+        timing2 = {}
+        self.assertEqual(stuck.read(budget=10.0, settle=3.0, timing=timing2), [card()])
+        self.assertEqual(timing2["reason"], "unfinished_unreadable")
+        self.assertAlmostEqual(timing2["tabs_ms"], 3000, delta=1)
+        stuck.assert_restored(self)
+
+    def test_bridge_logs_explicit_reasons_for_untraveled_and_account_mismatch(self):
+        for reason, expected in (("untraveled_unreadable", "未出行订单列表尚未核实"),
+                                 ("pagination_unreadable", "未出行订单存在多页"),
+                                 ("transport_unavailable", "未能建立官方订单响应核验"),
+                                 ("account_changed", "登录账号未能复核或已变化"),
+                                 ("partial", "订单列表信息不完整")):
+            with self.subTest(reason=reason):
+                bridge, task, _ = self.bridge()
+                logs = []
+                bridge.log = lambda message, level="INFO": logs.append((level, message))
+                blocked, _ = self.check(bridge, task, None, reason=reason)
+                self.assertTrue(blocked)
+                self.assertIn(expected, logs[0][1])
+        bridge, task, _ = self.bridge()
+        logs = []
+        bridge.log = lambda message, level="INFO": logs.append((level, message))
+        bridge.driver.execute_async_script.side_effect = ["a" * 64, "b" * 64]
+        blocked, _ = self.check(bridge, task, [])
+        self.assertTrue(blocked)
+        self.assertEqual(self.results(bridge, task)[0]["reason"], "account_changed")
+        self.assertIn("登录账号未能复核或已变化", logs[0][1])
+
+    def test_transport_failures_and_pagination_block_even_with_empty_or_partial_dom(self):
+        ok_empty = {"requests": 1, "inFlight": 0, "ok": True, "empty": True, "failed": False, "count": 0, "total": 0, "cache": False}
+        failed_tr = {"requests": 1, "inFlight": 0, "ok": False, "empty": False, "failed": True, "count": None, "total": None, "cache": False}
+        # P0-1: unfinished AJAX failed (HTTP 500/JSON/status=false) while DOM shows official empty placeholder -> blocked.
+        for label, unfinished_tr, untraveled_tr, expected_reason in (
+                ("unfinished failed", failed_tr, ok_empty, "unfinished_unreadable"),
+                ("untraveled business fail", ok_empty, failed_tr, "untraveled_unreadable"),
+                ("both verified empty", ok_empty, ok_empty, None)):
+            with self.subTest(label=label):
+                tabs = FakeTabs([], [])
+                tabs.page.expected_account = "a" * 64
+                tabs.driver.execute_async_script.return_value = "a" * 64
+                tabs.driver.execute_script.side_effect = lambda js, u=unfinished_tr, t=untraveled_tr: {
+                    "active": [tabs.active], "loading": 0, "empty": tabs.active == "未出行订单",
+                    "transport": {"installed": True, "unfinished": u, "untraveled": t},
+                }
+                timing = {}
+                orders = tabs.read(timing=timing)
+                if expected_reason is None:
+                    self.assertEqual(orders, [])
+                    self.assertTrue(timing.get("complete"))
+                else:
+                    self.assertFalse(timing.get("complete"))
+                    self.assertEqual(timing.get("reason"), expected_reason)
+
+        # P0-3: paginated untraveled list blocks with pagination_unreadable even when page 1 has unrelated orders.
+        other = card(order_id="E99", passengers=["别人"])
+        for mode in ("dom_pager", "transport_total"):
+            with self.subTest(mode=mode):
+                tabs = FakeTabs([], [other])
+                tabs.page.expected_account = "a" * 64
+                tabs.driver.execute_async_script.return_value = "a" * 64
+                untraveled_tr = {"requests": 1, "inFlight": 0, "ok": True, "empty": False, "failed": False,
+                                 "count": 1, "total": 9 if mode == "transport_total" else 1, "cache": False}
+                tabs.driver.execute_script.side_effect = lambda js, m=mode, t=untraveled_tr: {
+                    "active": [tabs.active], "loading": 0, "empty": False,
+                    "morePages": m == "dom_pager" and tabs.active == "未出行订单",
+                    "transport": {"installed": True, "unfinished": ok_empty, "untraveled": t},
+                }
+                timing = {}
+                self.assertEqual(tabs.read(timing=timing), [other])
+                self.assertEqual(timing.get("reason"), "pagination_unreadable")
+                self.assertFalse(timing.get("complete"))
+
+    def test_cross_poll_partial_overwrite_and_failure_precedence_never_clear(self):
+        from selenium.common.exceptions import ElementClickInterceptedException
+        conflict = card()
+        other = card(passengers=["别人"])
+        incomplete = card(passengers=[])
+        no_id = card(order_id="", passengers=[])
+
+        def run_seq(first, second, *, nav=0.0, budget=10.0, settle=3.0):
+            tabs = FakeTabs([], [])
+            tabs.page.expected_account = "a" * 64
+            tabs.driver.get.side_effect = lambda url: setattr(tabs, "elapsed", nav)
+            tabs.driver.execute_async_script.return_value = "a" * 64
+            idx = {"未完成订单": 0, "未出行订单": 0}
+            curr = {}
+            def snap():
+                seq = first if tabs.active == "未完成订单" else second
+                item = seq[min(len(seq) - 1, idx[tabs.active])]
+                idx[tabs.active] += 1
+                curr.clear()
+                curr.update(item)
+                return {"url": ORDER_URL, "orders": list(item.get("orders", [])),
+                        "pendingEmpty": tabs.active == "未完成订单" and item.get("empty", False),
+                        **{k: v for k, v in item.items() if k in ("queueFailed", "processing", "dialogs", "verification")}}
+            tabs.page.snapshot.side_effect = snap
+            tabs.driver.execute_script.side_effect = lambda js: {
+                "active": [tabs.active], "loading": curr.get("loading", 0),
+                "empty": curr.get("empty", False), "failure": curr.get("failure", False),
+            }
+            timing = {}
+            orders = tabs.read(budget=budget, settle=settle, timing=timing)
+            return orders, timing
+
+        # P0-2: loading incomplete card followed by blank/empty/queueFailed never authorizes clear.
+        for second_poll in ({"orders": []}, {"empty": True}, {"queueFailed": True}):
+            orders, timing = run_seq([{"orders": [incomplete], "loading": 1}, second_poll], [{"empty": True}])
+            self.assertFalse(timing.get("complete"))
+        # Same ID overwritten across polls preserves conflict record and flags partial.
+        orders, timing = run_seq([{"orders": [conflict], "loading": 1}, {"orders": [other]}], [{"empty": True}])
+        self.assertTrue(trip_conflicts(orders, CONFIG, DATES))
+        self.assertEqual(timing.get("reason"), "partial")
+        # Queue failure + empty on either tab blocks.
+        _, timing_f = run_seq([{"empty": True, "queueFailed": True}], [{"empty": True}])
+        self.assertFalse(timing_f.get("complete"))
+        _, timing_g = run_seq([{"empty": True}], [{"empty": True, "queueFailed": True}])
+        self.assertFalse(timing_g.get("complete"))
+        # Untraveled partial poll does not seed `seen` for early exit before a conflict appears.
+        orders_i, _ = run_seq([{"empty": True}], [{"orders": [other, no_id]}, {"orders": [other]}, {"orders": [other, conflict]}])
+        self.assertTrue(trip_conflicts(orders_i, CONFIG, DATES))
+        # P1-4: fade-out grace finishes cleanly when loading clears shortly after settle within budget.
+        slow_seq = [{"empty": True, "loading": 1}] * 33 + [{"empty": True, "loading": 0}]
+        orders_slow, timing_slow = run_seq([{"empty": True}], slow_seq, budget=10.0, settle=3.0)
+        self.assertEqual(orders_slow, [])
+        self.assertTrue(timing_slow.get("complete"))
+        # P1-4: click intercepted by slow mask returns loading cleanly instead of raising.
+        tabs = FakeTabs([], [])
+        tabs.page.expected_account = "a" * 64
+        tabs.driver.execute_async_script.return_value = "a" * 64
+        tabs.tab.click.side_effect = ElementClickInterceptedException("mask")
+        timing_click = {}
+        self.assertIsNone(tabs.read(timing=timing_click))
+        self.assertEqual(timing_click.get("reason"), "loading")
+        tabs.assert_restored(self)
+
+    def test_cross_id_replacement_correspondence_grace_budget_and_lifecycle_guards(self):
+        import threading
+        from railwatch_task import guard_browser
+        ok0 = {"ok": True, "empty": True, "failed": False, "count": 0, "total": 0, "inFlight": 0, "requests": 1, "cache": False}
+        ok1 = {**ok0, "empty": False, "count": 1, "total": 1}
+        failed = {**ok0, "empty": False, "ok": False, "failed": True, "count": None, "total": None}
+        conflict = card()
+        partial_a = card(order_id="EA", passengers=[])
+        blank_name = card(order_id="EN", passengers=[""])
+        clean_b = card(order_id="EB", passengers=["别人"])
+
+        def step(*rows, bucket=None, loading=0, empty=False):
+            return list(rows), (bucket if bucket is not None else (ok1 if rows else ok0)), loading, empty
+
+        empty_step = step(empty=True)
+
+        def run_timed(seq_unfinished, seq_untraveled, *, budget=10.0, nav=0.0, conf=0.0, click=0.0):
+            tabs = FakeTabs([], [])
+            tabs.driver.execute_cdp_cmd.return_value = {"identifier": "2"}
+            tabs.page.expected_account = "a" * 64
+            tabs.driver.get.side_effect = lambda url: setattr(tabs, "elapsed", nav)
+            tabs.driver.execute_async_script.side_effect = lambda *args: (setattr(tabs, "elapsed", tabs.elapsed + conf) or "a" * 64)
+            def activate():
+                tabs.active = "未出行订单"
+                tabs.elapsed += click
+            tabs.tab.click.side_effect = activate
+            idx = [0, 0]
+            current = [empty_step, empty_step]
+            def snap():
+                n = int(tabs.active == "未出行订单")
+                seq = (seq_unfinished, seq_untraveled)[n]
+                row = seq[min(len(seq) - 1, idx[n])]
+                current[n] = row
+                idx[n] += 1
+                if row is None:
+                    return {}
+                return {"url": ORDER_URL, "orders": list(row[0]), "pendingEmpty": n == 0 and row[3]}
+            def state(js):
+                n = int(tabs.active == "未出行订单")
+                row = current[n] or empty_step
+                return {
+                    "active": [tabs.active], "loading": row[2], "empty": row[3],
+                    "transport": {"installed": True,
+                                  "unfinished": (current[0] or empty_step)[1],
+                                  "untraveled": (current[1] or empty_step)[1]},
+                }
+            tabs.page.snapshot.side_effect = snap
+            tabs.driver.execute_script.side_effect = state
+            timing = {}
+            orders = tabs.read(budget=budget, settle=3.0, timing=timing)
+            tabs.assert_restored(self)
+            return orders, timing
+
+        # Cross-ID incomplete EA replaced by complete EB never clears on either tab.
+        _, t_unf = run_timed([step(partial_a, loading=1), step(clean_b)], [empty_step])
+        self.assertFalse(t_unf.get("complete"))
+        self.assertEqual(t_unf.get("reason"), "partial")
+        _, t_unt = run_timed([empty_step], [step(partial_a, loading=1), step(clean_b)])
+        self.assertFalse(t_unt.get("complete"))
+        self.assertEqual(t_unt.get("reason"), "partial")
+
+        # Empty passenger string [""] is rejected as partial.
+        _, t_name = run_timed([empty_step], [step(blank_name)])
+        self.assertFalse(t_name.get("complete"))
+        self.assertEqual(t_name.get("reason"), "partial")
+
+        # Failed transport poll never seeds `seen` for early exit before a conflict appears.
+        orders_fail_seen, t_fail_seen = run_timed([empty_step], [step(clean_b, bucket=failed), step(clean_b), step(conflict)])
+        self.assertFalse(t_fail_seen.get("complete"))
+        self.assertEqual(len(trip_conflicts(orders_fail_seen, CONFIG, DATES)), 1)
+
+        # Unreadable later poll on untraveled preserves already-observed conflict evidence.
+        orders_lost, t_lost = run_timed([empty_step], [step(conflict), None])
+        self.assertEqual(t_lost.get("reason"), "not_official_page")
+        self.assertEqual(len(trip_conflicts(orders_lost, CONFIG, DATES)), 1)
+
+        # Fade-out grace allows one confirming poll for slow non-empty cards.
+        orders_grace, t_grace = run_timed([empty_step], [step(clean_b, loading=1)] * 33 + [step(clean_b)])
+        self.assertEqual(orders_grace, [clean_b])
+        self.assertTrue(t_grace.get("complete"))
+
+        # Post-read account check exceeding overall budget revokes completion.
+        _, t_budget = run_timed([empty_step], [step(clean_b)], budget=3.0, nav=2.0, conf=0.55, click=0.1)
+        self.assertFalse(t_budget.get("complete"))
+        self.assertEqual(t_budget.get("reason"), "budget")
+
+        # Repeated changed signature deduplicates by (order_id, signature set).
+        orders_dedup, t_dedup = run_timed([empty_step], [step(conflict), step(card(passengers=["别人"]))])
+        self.assertEqual(t_dedup.get("reason"), "partial")
+        self.assertEqual(len(orders_dedup), 2)
+        self.assertEqual(len(trip_conflicts(orders_dedup, CONFIG, DATES)), 1)
+
+        # Count / duplicate / missing-total / multi-request / unscoped transport mismatches all block.
+        for bad_bucket, rows in (
+                ({**ok0, "count": 0}, [clean_b]),
+                ({**ok1, "count": 2, "total": 2}, [clean_b, clean_b]),
+                ({**ok1, "total": None}, [clean_b]),
+                ({**ok1, "requests": 2}, [clean_b]),
+                ({**ok1, "scoped": False}, [clean_b])):
+            _, t_bad = run_timed([empty_step], [step(*rows, bucket=bad_bucket)])
+            self.assertFalse(t_bad.get("complete"), bad_bucket)
+
+        # Non-WebDriver proxy without working CDP fails closed without exemption.
+        tabs_proxy = FakeTabs([], [])
+        tabs_proxy.driver._allow_unverified_transport = False
+        tabs_proxy.page._allow_unverified_transport = False
+        tabs_proxy.page.expected_account = "a" * 64
+        tabs_proxy.driver.execute_cdp_cmd.side_effect = RuntimeError("cdp unsupported")
+        t_proxy = {}
+        self.assertIsNone(tabs_proxy.read(timing=t_proxy))
+        self.assertEqual(t_proxy.get("reason"), "transport_unavailable")
+        tabs_proxy.assert_restored(self)
+
+        # Cancellation under guard_browser switches back to temporary before removing CDP script and restores tab.
+        tabs_cancel = FakeTabs([], [], loading=1)
+        tabs_cancel.page.expected_account = "a" * 64
+        tabs_cancel.driver.execute_cdp_cmd.return_value = {"identifier": "7"}
+        task = MonitorTask(dict(CONFIG))
+        tabs_cancel.page.stop = task.cancel.is_set
+        cdp_targets = []
+        def record_cdp(cmd, params):
+            cdp_targets.append((cmd, tabs_cancel.driver.current_window_handle, params.get("identifier")))
+            return {"identifier": "7"}
+        tabs_cancel.driver.execute_cdp_cmd.side_effect = record_cdp
+        def cancel_during_wait(dt):
+            tabs_cancel.driver.current_window_handle = "main"
+            task.cancel.set()
+        tabs_cancel.page.wait.side_effect = cancel_during_wait
+        with guard_browser(tabs_cancel.driver, task, lambda: None, call_lock=threading.RLock()):
+            with self.assertRaises(TaskCancelled):
+                tabs_cancel.read()
+        self.assertEqual(cdp_targets, [
+            ("Page.addScriptToEvaluateOnNewDocument", "temporary", None),
+            ("Page.removeScriptToEvaluateOnNewDocument", "temporary", "7"),
+        ])
+        tabs_cancel.assert_restored(self)
 
     def test_account_requires_official_conf_and_uses_only_an_ephemeral_digest(self):
         from railwatch_trip_check import account_identity

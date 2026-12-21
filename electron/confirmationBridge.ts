@@ -4,9 +4,32 @@ export type ConfirmationFact = {
   tone?: "warn" | "mono";
 };
 
+/** Display values from the exact start request awaiting confirmation. */
+export type MonitorConfirmation = {
+  from: string;
+  to: string;
+  dates: string[];
+  trains: string;
+  seats: string;
+  passengers: string;
+  saleAt: string | null;
+  autoStopAt: string | null;
+  maintenance: string | null;
+  submit: string | null;
+  alternate: {
+    plan: string;
+    deadline: string;
+    newTrains: { windows: string[]; conditions: string } | null;
+    terms: string;
+  } | null;
+  watch: string | null;
+  notice: string;
+};
+
 export type ConfirmationPrompt = {
   title: string;
   message: string;
+  monitor?: MonitorConfirmation;
   facts?: ConfirmationFact[];
   notes?: string[];
   okText?: string;

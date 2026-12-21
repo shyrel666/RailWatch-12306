@@ -10,6 +10,7 @@ import { AboutPage } from "./components/AboutPage";
 import { DashboardPage } from "./components/DashboardPage";
 import { EventPanel } from "./components/EventPanel";
 import { MonitorPage } from "./components/MonitorPage";
+import { MonitorNotice, MonitorReview } from "./components/MonitorConfirmation";
 import { OrderCenterPage } from "./components/OrderCenterPage";
 import { RunReviews } from "./components/RunReviews";
 import { SettingsPage } from "./components/SettingsPage";
@@ -350,18 +351,20 @@ function RailWatchAppContent({ appearance }: RailWatchAppContentProps) {
   );
 
   const showThemedDialog = useCallback<ThemedDialog>(
-    ({ title, content, facts, notes, okText, cancelText, kind, danger }) =>
+    ({ title, content, monitor, facts, notes, okText, cancelText, kind, danger }) =>
       new Promise<boolean>((resolve) => {
         modal.confirm({
           title,
-          content: <DialogCopy text={content} facts={facts} notes={notes} />,
-          icon: kind === "info" ? <Info className="dialog-symbol" size={20} /> : danger
+          content: monitor ? <MonitorReview data={monitor} /> : <DialogCopy text={content} facts={facts} notes={notes} />,
+          icon: monitor ? null : kind === "info" ? <Info className="dialog-symbol" size={20} /> : danger
             ? <TriangleAlert className="dialog-symbol danger" size={20} /> : <CircleHelp className="dialog-symbol" size={20} />,
           okText,
           cancelText,
           centered: true,
-          className: "railwatch-dialog",
-          width: 480,
+          className: monitor ? "railwatch-dialog monitor-confirm" : "railwatch-dialog",
+          width: monitor ? 616 : 480,
+          closable: !!monitor,
+          footer: monitor ? buttons => <><MonitorNotice data={monitor} /><div>{buttons}</div></> : undefined,
           zIndex: 1200,
           okCancel: kind !== "info",
           okButtonProps: { danger, style: danger ? { color: "var(--surface)" } : undefined },

@@ -581,23 +581,11 @@ export type UpdateRuntimeState = {
   result?: UpdateCheckResult;
 };
 
-export type ConfirmFact = {
-  label: string;
-  value: string;
-  tone?: "warn" | "mono";
-};
-
-export type ConfirmRequestPayload = {
-  id: string;
-  title: string;
-  message: string;
-  facts?: ConfirmFact[];
-  notes?: string[];
-  okText?: string;
-  cancelText?: string;
-  kind?: "confirm" | "info";
-  danger?: boolean;
-};
+export type {
+  ConfirmationFact as ConfirmFact,
+  ConfirmationRequestPayload as ConfirmRequestPayload,
+  MonitorConfirmation,
+} from "../electron/confirmationBridge";
 
 export type ExportLocation = { name: string; path: string };
 export type ExportLocations = { directory: string; fileName: string; shortcuts: ExportLocation[]; drives?: ExportLocation[] };
