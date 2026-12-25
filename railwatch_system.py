@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Tuple
 
 from railwatch_config_contract import redact_proxy_url
+from railwatch_tls import create_https_context
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 _PROXY_ENV_KEYS = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy")
@@ -71,7 +72,7 @@ def _probe_host(host: str, port: int = 443, timeout: float = _PROBE_TIMEOUT) -> 
 def _probe_http(url: str, timeout: float = _PROBE_TIMEOUT) -> bool:
     request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "RailWatch/1.0"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout, context=create_https_context()) as response:
             return 200 <= response.status < 500
     except urllib.error.HTTPError as exc:
         return 200 <= exc.code < 500

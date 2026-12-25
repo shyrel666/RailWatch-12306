@@ -12,6 +12,8 @@ from railwatch_dates import beijing_now
 import urllib.error
 import urllib.request
 
+from railwatch_tls import create_https_context
+
 # Dynamic page: the static login.html is served by the CDN with Age > 0 and
 # would always be rejected by the cache guard below (verified 2026-09-28).
 DEFAULT_12306_TIME_URL = "https://kyfw.12306.cn/otn/leftTicket/init"
@@ -66,7 +68,7 @@ class ServerTimeSync:
                 headers={"User-Agent": "RailWatch/1.0", "Cache-Control": "no-cache", "Pragma": "no-cache"},
             )
             started_wall, started_mono = time.time(), time.monotonic()
-            with urllib.request.urlopen(request, timeout=5) as response:
+            with urllib.request.urlopen(request, timeout=5, context=create_https_context()) as response:
                 date_header = response.headers.get("Date")
                 if not date_header:
                     raise RuntimeError("12306 响应缺少 Date 头")

@@ -89,7 +89,7 @@ def for_target(entry):
 a.datas = list(filter(for_target, a.datas))
 a.binaries = list(filter(for_target, a.binaries))
 collected = {name.replace("\\", "/") for name, *_ in a.datas + a.binaries}
-required = {manager_path, "LICENSE.chromedriver", "THIRD_PARTY_NOTICES.chromedriver"}
+required = {manager_path, "LICENSE.chromedriver", "THIRD_PARTY_NOTICES.chromedriver", "certifi/cacert.pem"}
 if IS_WINDOWS:
     required.add("win32/win32crypt.pyd")
 if required - collected:

@@ -9,6 +9,7 @@ import time
 import urllib.request
 
 from railwatch_dates import validate_travel_date
+from railwatch_tls import create_https_context
 
 SOURCE_URL = "https://kyfw.12306.cn/index/view/infos/sale_time.html"
 DATA_URL = "https://kyfw.12306.cn/otn/index12306/queryAllCacheSaleTime"
@@ -50,7 +51,7 @@ def fetch_schedules() -> list[dict]:
     request = urllib.request.Request(DATA_URL, data=b"", headers={
         "Referer": SOURCE_URL, "User-Agent": "RailWatch/1.0", "Cache-Control": "no-cache",
     })
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with urllib.request.urlopen(request, timeout=10, context=create_https_context()) as response:
         data = response.read(2_000_001)
     if len(data) > 2_000_000:
         raise ValueError("官方起售数据超出大小限制")

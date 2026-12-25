@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.5](docs/releases/v1.1.5.md) - 2026-12-25
+
+### 修复与改进
+
+- 修复部分 Windows 与 macOS 设备下载或更新站点编码（`station_name.js`）时因本地缺少根证书缓存而报 SSL 证书验证失败（`CERTIFICATE_VERIFY_FAILED`）的问题；同步修复官方起售时间查询、时间辅助检查与网络连通性检测的同源 HTTPS 证书校验问题，并保留对系统受信任根证书的兼容。
+- 打包期增加内置 `certifi/cacert.pem` 证书包校验，更新 README 界面截图。
+
 ## [1.1.4](docs/releases/v1.1.4.md) - 2026-12-21
 
 ### 修复与改进

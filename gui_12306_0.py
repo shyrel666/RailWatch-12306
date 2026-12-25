@@ -57,6 +57,7 @@ from railwatch_task import TaskCancelled, is_session_lost
 from railwatch_date_plan import DatePlan
 from railwatch_policies import DATE_STRATEGIES, ORDER_POLICIES, QUERY_STRATEGIES
 from railwatch_timing import PhaseTiming
+from railwatch_tls import create_https_context
 
 
 def _safe_print(title: str, msg: str) -> None:
@@ -475,9 +476,10 @@ class StationCodeResolver:
         self.log("⬇️ 正在下载站点编码（station_name.js）...")
         
         max_retries = 3
+        tls_context = create_https_context()
         for attempt in range(max_retries):
             try:
-                with urllib.request.urlopen(STATION_JS_URL, timeout=20) as response:
+                with urllib.request.urlopen(STATION_JS_URL, timeout=20, context=tls_context) as response:
                     js_text = response.read().decode("utf-8", errors="ignore")
                 break
             except Exception as e:
